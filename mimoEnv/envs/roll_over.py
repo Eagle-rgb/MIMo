@@ -1621,7 +1621,13 @@ class MIMoRollOverEnv(MIMoEnv):
             # commands on [-1, 1] mapped onto activation [0, 1], so a zero action there would
             # settle MIMo with every muscle co-contracted at half activation instead of limp.
             # Bit-identical for the spring-damper model, whose neutral action is zeros.
-            self._set_action(self.actuation_model.neutral_action())
+            #
+            # 17.10.2026 Straight to the actuation model, past '_set_action': under
+            # '--motor_delay' that would queue the neutral action and apply an old one instead --
+            # measured, the settle steps of episode 2 ran on an action from episode 1 and left 25
+            # of 49 joints more than 0.1 rad off. The settle is not part of the episode, so it
+            # is not delayed. Identical to '_set_action' when 'motor_delay' is 0.
+            self.actuation_model.action(self.actuation_model.neutral_action())
             mujoco.mj_step(self.model, self.data, nstep=self.steps_after_reset)
 
     def reset_model(self):

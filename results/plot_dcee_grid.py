@@ -25,7 +25,6 @@ import json
 import os
 
 import matplotlib
-matplotlib.use('Agg')
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
@@ -121,8 +120,37 @@ def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, tit
                                       boxstyle='round,pad=0.3'),
                      color='#333333')
 
+def plot(axes, panels, cmap, titles, metric='successful', threshold=0.75):
+    """ Draws all DCEE grids.
+    
+    threshold: The success threshold above which a seed counts as successful.
+    metric: 'successful' or 'roll_rate'. Influences how colors are chosen.
+    titles: Titles per DCEE grid. If 'None', no titles are drawn.
+    """
+    if titles is None:
+        titles = []
+    for index, ((cells, ages, source, _posture), ax) in enumerate(zip(panels, axes)):
+        draw_panel(ax, cells, ages, source, cmap, metric, threshold,
+                label_axes=(index == 0), title=titles[index] if index < len(titles) else '')
+
+def draw_colorbar(fig, axes, panels, cmap, cbar_label=None, metric='successful', cbar_fraction=None, labelpad=2, shrink=1.0):
+    mappable = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=100))
+    mappable.set_array([])
+    label = cbar_label or ("Mean Roll Rate [%]" if metric == 'roll_rate'
+                                else "Success Rate [%]")
+    fraction = (cbar_fraction if cbar_fraction is not None
+                else (0.05 if len(panels) == 1 else 0.02))
+    cbar = fig.colorbar(mappable, ax=axes, orientation='vertical', fraction=fraction,
+                        location='right', pad=0.01, shrink=shrink)
+    # The notebook pulls the label onto the bar with labelpad=-20; at a single-panel width
+    # that lands it on top of the 0%/100% ticks, so it sits just clear of them instead.
+    cbar.set_label(label, rotation=90, labelpad=labelpad)
+    cbar.outline.set_visible(False)
+    cbar.set_ticks([0, 100])
+    cbar.set_ticklabels(['0%', '100%'])
 
 def main():
+    matplotlib.use('Agg')
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--json', action='append', required=True, metavar='PATH',
@@ -176,30 +204,15 @@ def main():
 
     width = args.width if args.width is not None else (2.8 if len(panels) == 1 else 5.6)
     height = args.height if args.height is not None else (2.8 if len(panels) == 1 else 3.0)
-    cmap = mcolors.LinearSegmentedColormap.from_list('dcee', list(RAMP))
 
     fig, axes = plt.subplots(1, len(panels), figsize=(width, height), sharey=True,
                              constrained_layout=True, squeeze=False)
     axes = list(axes[0])
-    for index, ((cells, ages, source, _posture), ax) in enumerate(zip(panels, axes)):
-        draw_panel(ax, cells, ages, source, cmap, args.metric, args.threshold,
-                   label_axes=(index == 0), title=titles[index] if index < len(titles) else '')
+    cmap = mcolors.LinearSegmentedColormap.from_list('dcee', list(RAMP))
+    plot(axes, panels, cmap, titles, args.metric, args.threshold)
 
     if not args.no_colorbar:
-        mappable = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=100))
-        mappable.set_array([])
-        label = args.cbar_label or ("Mean Roll Rate [%]" if args.metric == 'roll_rate'
-                                   else "Success Rate [%]")
-        fraction = (args.cbar_fraction if args.cbar_fraction is not None
-                    else (0.05 if len(panels) == 1 else 0.02))
-        cbar = fig.colorbar(mappable, ax=axes, orientation='vertical', fraction=fraction,
-                            location='right', pad=0.01)
-        # The notebook pulls the label onto the bar with labelpad=-20; at a single-panel width
-        # that lands it on top of the 0%/100% ticks, so it sits just clear of them instead.
-        cbar.set_label(label, rotation=90, labelpad=2)
-        cbar.outline.set_visible(False)
-        cbar.set_ticks([0, 100])
-        cbar.set_ticklabels(['0%', '100%'])
+        draw_colorbar(fig, axes, panels, cmap, args.cbar_label, args.metric, args.cbar_fraction)
 
     if args.title:
         fig.suptitle(args.title)

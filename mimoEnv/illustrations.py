@@ -697,6 +697,17 @@ An example is '251206_prone_linear_1e6_test'
                         help="Half-width in DEGREES of the uniform noise added to every joint "
                              "at reset. Unset is the historical +-0.01 rad (0.573 deg). Values "
                              "are clipped to the joint limits.")
+    # 17.10.2026 Sensorimotor delays, in env steps (10 ms each).
+    parser.add_argument('--sensory_delay', default=0, type=int, required=False,
+                        help="Delay of every observation in env steps (10 ms each). The policy "
+                             "sees the sensors -- achieved_goal included, since that stands "
+                             "for MIMo's own estimate of his posture -- from this many steps "
+                             "ago; desired_goal is not delayed. The first steps of an episode "
+                             "repeat the reset observation. Default 0, no delay.")
+    parser.add_argument('--motor_delay', default=0, type=int, required=False,
+                        help="Delay of every action in env steps (10 ms each): an action is "
+                             "applied this many steps after the policy sent it, and the first "
+                             "steps of an episode apply the neutral action. Default 0.")
     parser.add_argument('--init_seed', default=None, type=int, required=False,
                         help="Seed of the start states: with the same seed the same sequence "
                              "of start episodes comes up, in training and in --test. Seeds the "
@@ -966,6 +977,17 @@ An example is '251206_prone_linear_1e6_test'
     if (goal_low is None) != (goal_high is None):
         raise ValueError("Provide both --goal_low and --goal_high, or neither.")
 
+    for flag in ('sensory_delay', 'motor_delay'):
+        if getattr(args, flag) < 0:
+            raise ValueError(f"--{flag} must not be negative, got {getattr(args, flag)}.")
+    if use_her and args.sensory_delay > 0:
+        # 17.10.2026 HER relabels onto obs['achieved_goal'], which is delayed, while the env
+        # pays the reward on the current one. The relabelled rewards would then not be the ones
+        # the env would have paid for that goal -- a quiet inconsistency rather than an error.
+        raise ValueError(
+            "--sensory_delay with --her is not supported: the achieved_goal HER relabels onto is "
+            "the delayed one, the reward is computed on the current one.")
+
     # 13.09.2026 The PPO update-size knobs have no meaning outside PPO. Say so rather than
     # accepting them silently -- a sweep script that passes --n_epochs to a SAC run and sees no
     # difference is exactly the kind of quiet no-op this file keeps a record of.
@@ -1094,6 +1116,8 @@ An example is '251206_prone_linear_1e6_test'
             floor_solimp_width=args.floor_solimp_width,
             slope=args.slope,
             init_noise_deg=args.init_noise,
+            sensory_delay=args.sensory_delay,
+            motor_delay=args.motor_delay,
             seatback_angle=args.seatback_angle,
             base_angle=args.base_angle,
             cos_goal_pool=args.cos_goal_pool,
@@ -1287,6 +1311,11 @@ An example is '251206_prone_linear_1e6_test'
         # every data.yml written before that date, where None is the historical 0.01 rad.
         # '--init_seed' is deliberately not stored -- it describes the invocation.
         'init_noise': args.init_noise,
+        # 17.10.2026 Experiment-defining: a delayed MIMo is a different agent, and a policy
+        # trained with a delay and evaluated without one acts on information it never had.
+        # Absent from every data.yml written before that date, where 0 is what they ran with.
+        'sensory_delay': args.sensory_delay,
+        'motor_delay': args.motor_delay,
         # 15.10.2026 Stored, unlike '--init_seed': the weights of this run descend from it, and
         # it is what groups runs into "same initialisation" for the variance analysis. Absent
         # from every data.yml written before that date, i.e. unseeded.
@@ -1401,6 +1430,8 @@ An example is '251206_prone_linear_1e6_test'
             floor_solimp_width=args.floor_solimp_width,
             slope=args.slope,
             init_noise_deg=args.init_noise,
+            sensory_delay=args.sensory_delay,
+            motor_delay=args.motor_delay,
             seatback_angle=args.seatback_angle,
             base_angle=args.base_angle,
             vision_params=DEFAULT_VISION_PARAMS if args.vision else None,

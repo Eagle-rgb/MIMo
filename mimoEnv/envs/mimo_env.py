@@ -8,6 +8,7 @@ import numpy as np
 import mujoco
 from mujoco import MjData, MjModel
 import copy
+from collections import deque
 from typing import Dict, Type
 
 from gymnasium import spaces, utils
@@ -361,8 +362,14 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         self.goals_in_observation = goals_in_observation
         self.achieved_goal_in_observation = achieved_goal_in_observation
         self.done_active = done_active
-        self.sensory_delay = sensory_delay
-        self.motor_delay = motor_delay
+        # 17.10.2026 Delays in env steps (one step = frame_skip physics steps, 10 ms for the
+        # roll-over env). 'delay=d' means the policy sees the observation from d steps ago and
+        # the action it sends now is applied d steps later. See '_delayed_observation'.
+        for name, value in (("sensory_delay", sensory_delay), ("motor_delay", motor_delay)):
+            if int(value) != value or value < 0:
+                raise ValueError(f"'{name}' must be a non-negative integer, got {value}.")
+        self.sensory_delay = int(sensory_delay)
+        self.motor_delay = int(motor_delay)
 
         # Here we have most MIMo specific attributes. These are populated during _initialize_simulation, which is
         # called by MujocoEnv during its initialization.
@@ -543,9 +550,9 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         By default, the actuation space contains only MIMos actuators.
         """
 
-        # If motor delays, creates empty action history
+        # If motor delays, creates the action history
         if self.motor_delay > 0:
-            self._action_history = []
+            self._reset_action_history()
 
         self.action_space = self.actuation_model.get_action_space()
 
@@ -587,7 +594,7 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
 
         # If sensory delays, creates empty observation history
         if self.sensory_delay > 0:
-            self._obs_history = []
+            self._reset_obs_history()
 
         self.observation_space = spaces.Dict(spaces_dict)
 
@@ -713,12 +720,36 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         Returns:
             numpy.ndarray: Action array from self.motor_delay timesteps in the past.
         """
-        # Store current action
-        self._action_history.append(action)
-        # Get oldest action from history
-        if len(self._action_history) < self.motor_delay:
-            return self._action_history[0]
-        return self._action_history.pop(0)
+        # 17.10.2026 Rewritten. The old version appended and then popped from a list, which made
+        # 'motor_delay=d' a delay of d-1 steps (1 was a no-op; measured bit-identical to no delay),
+        # and the list was only ever cleared in '_reset_simulation', which gymnasium 1.0.0 never
+        # calls -- so the first actions of an episode were the previous episode's last ones.
+        # Now: a deque of length d+1, pre-filled with d neutral actions at every reset, so action
+        # a_t is applied at step t+d and the first d steps of an episode are neutral.
+        self._action_history.append(np.array(action, copy=True))
+        return self._action_history[0]
+
+    def _reset_action_history(self):
+        """ Empties the motor delay buffer: the next :attr:`.motor_delay` steps apply the neutral action. """
+        neutral = self.actuation_model.neutral_action()
+        self._action_history = deque([neutral] * self.motor_delay, maxlen=self.motor_delay + 1)
+
+    def _reset_obs_history(self):
+        """ Empties the sensory delay buffer: the next observations repeat the reset observation. """
+        self._obs_history = deque(maxlen=self.sensory_delay + 1)
+
+    def reset(self, *, seed=None, options=None):
+        """ Clears the sensorimotor delay buffers, then resets as :class:`MujocoEnv` does.
+
+        17.10.2026 The buffers used to be cleared in '_reset_simulation', which gymnasium 1.0.0's
+        'MujocoEnv.reset' does not call. Cleared before 'reset_model', because that is where the
+        reset observation is collected and has to enter an empty buffer.
+        """
+        if self.sensory_delay > 0:
+            self._reset_obs_history()
+        if self.motor_delay > 0:
+            self._reset_action_history()
+        return super().reset(seed=seed, options=options)
 
     def do_simulation(self, action, n_frames):
         """ Step simulation forward for `n_frames` number of steps.
@@ -817,11 +848,12 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         self.mujoco_renderer = MujocoRenderer(
             self.model, self.data, default_camera_config
         )
-        # If sensorimotor delays, reset histories
+        # If sensorimotor delays, reset histories. (Dead under gymnasium 1.0.0 like the rest of
+        # this method; 'reset' does it now.)
         if self.sensory_delay > 0:
-            self._obs_history = []
+            self._reset_obs_history()
         if self.motor_delay > 0:
-            self._action_history = []
+            self._reset_action_history()
 
     def get_proprio_obs(self, sparse=False):
         """ Collects and returns the outputs of the proprioceptive system.
@@ -944,12 +976,25 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         Returns:
             Dict: Observation dictionary from self.delay timesteps in the past.
         """
-        # Store current observation
-        self._obs_history.append(observation)
-        # Get oldest observation from history
-        if len(self._obs_history) < self.sensory_delay:
-            return self._obs_history[0]
-        return self._obs_history.pop(0)
+        # 17.10.2026 Rewritten, same two bugs as '_delayed_action': 'sensory_delay=d' delayed by
+        # d-1 steps, and the buffer survived the reset, so the reset observation of episode n+1
+        # was a step of episode n. Now a deque of length d+1, emptied in 'reset': the reset
+        # observation o_0 is returned for steps 0..d, then o_{t-d}.
+        #
+        # 'desired_goal' is NOT delayed. It is the task MIMo is given, not something he senses,
+        # and a delayed copy would hand him the previous episode's goal for the first d steps under
+        # --goal_low/--goal_high. 'achieved_goal' IS delayed: it stands for MIMo's own estimate of
+        # his posture, and he can only know that through his (delayed) senses.
+        #
+        # Copies, because a sensor getter returning a view of a buffer it overwrites would
+        # otherwise make every entry in the history the current one.
+        sensed = {key: np.array(value, copy=True) for key, value in observation.items()
+                  if key != "desired_goal"}
+        self._obs_history.append(sensed)
+        delayed = dict(self._obs_history[0])
+        if "desired_goal" in observation:
+            delayed["desired_goal"] = observation["desired_goal"]
+        return delayed
 
     def swap_facial_expression(self, emotion):
         """ Changes MIMos facial texture.

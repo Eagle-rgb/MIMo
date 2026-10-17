@@ -145,6 +145,10 @@ def env_kwargs(config, starting_position, goal):
         slope=config.get('slope') or 0.0,
         # 11.10.2026 Start noise in degrees. Absent before that date, where None is 0.01 rad.
         init_noise_deg=config.get('init_noise'),
+        # 17.10.2026 Sensorimotor delays in env steps. Absent before that date, where 0 is what
+        # every run trained with.
+        sensory_delay=config.get('sensory_delay') or 0,
+        motor_delay=config.get('motor_delay') or 0,
         # 06.10.2026 The Siegel device. Absent before that date, where None is no device.
         seatback_angle=config.get('seatback_angle'),
         base_angle=config.get('base_angle'),
@@ -522,6 +526,8 @@ def resolve_run(model_path, args, ages=None):
                       or args.floor_solimp_width is not None
                       or slope_override is not None
                       or getattr(args, 'init_noise', None) is not None
+                      or getattr(args, 'sensory_delay', None) is not None
+                      or getattr(args, 'motor_delay', None) is not None
                       or getattr(args, 'seatback_angle', None) is not None
                       or getattr(args, 'base_angle', None) is not None)
     if (args.missing_limb is not None or args.ghost_obs is not None
@@ -549,6 +555,11 @@ def resolve_run(model_path, args, ages=None):
     # with, a value scores the policy from more (or less) scattered start postures.
     if getattr(args, 'init_noise', None) is not None:
         config['init_noise'] = args.init_noise
+    # 17.10.2026 The delays, same pattern: unset keeps the delays the run trained with, a value
+    # (0 included) scores the policy under another one.
+    for key in ('sensory_delay', 'motor_delay'):
+        if getattr(args, key, None) is not None:
+            config[key] = getattr(args, key)
     # 06.10.2026 The device, same pattern: unset keeps what the run trained in, a value puts
     # the policy into that configuration (a floor-trained run into the device, for instance).
     for key in ('seatback_angle', 'base_angle'):
@@ -829,6 +840,9 @@ def _print_group(rows, skipped, summary, args, episodes):
         print(f"slope               : {args.slope:+g} deg, forced -- overrides each data.yml")
     if args.init_noise is not None:
         print(f"start noise         : +-{args.init_noise:g} deg, forced -- overrides each data.yml")
+    for flag in ('sensory_delay', 'motor_delay'):
+        if getattr(args, flag) is not None:
+            print(f"{flag:<20}: {getattr(args, flag)} steps, forced -- overrides each data.yml")
     if args.seatback_angle is not None or args.base_angle is not None:
         print(f"device              : seatback {args.seatback_angle or 0.0:g} deg / base "
               f"{args.base_angle or 0.0:g} deg, forced -- overrides each data.yml")
@@ -1090,6 +1104,13 @@ def main():
                              "overriding the one in the run's data.yml (0.01 rad = 0.573 deg "
                              "for every run saved before 11.10.2026). Scores a policy from "
                              "more scattered start postures; the episode seeds stay the same.")
+    parser.add_argument('--sensory_delay', default=None, type=int,
+                        help="Observation delay in env steps (10 ms), overriding the run's "
+                             "data.yml (0 for every run saved before 17.10.2026). --sensory_delay=0 "
+                             "scores a delay-trained run without its delay.")
+    parser.add_argument('--motor_delay', default=None, type=int,
+                        help="Action delay in env steps (10 ms), overriding the run's data.yml "
+                             "(0 for every run saved before 17.10.2026).")
     parser.add_argument('--slope', default=None, type=float,
                         help="Incline of the floor in degrees, -90 to 90, overriding the one in "
                              "the run's data.yml (0 for every run saved before 04.10.2026). "
@@ -1200,6 +1221,9 @@ def main():
         parser.error(f"--slope must lie in [-90, 90] degrees, got {args.slope}.")
     if args.init_noise is not None and args.init_noise < 0.0:
         parser.error(f"--init_noise must not be negative, got {args.init_noise}.")
+    for flag in ('sensory_delay', 'motor_delay'):
+        if getattr(args, flag) is not None and getattr(args, flag) < 0:
+            parser.error(f"--{flag} must not be negative, got {getattr(args, flag)}.")
 
     if args.siegel_sweep:
         clashes = [flag for flag, given in (
@@ -1350,6 +1374,9 @@ def main():
     print(f"episodes            : {episodes} (deterministic, ISR off, goal={goal_label(config, goal)}, "
           f"{start}, {episode_steps} steps)")
     print(f"floor               : {floor_label(config)}")
+    if config.get('sensory_delay') or config.get('motor_delay'):
+        print(f"delays              : sensory {config.get('sensory_delay') or 0} / "
+              f"motor {config.get('motor_delay') or 0} steps")
     if args.policy_goal is not None:
         print(f"policy was fed      : desired_goal={args.policy_goal:.2f} (constant -- the score "
               f"below is still measured against {goal:.2f})")

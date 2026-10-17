@@ -4,28 +4,36 @@ import numpy as np
 import matplotlib.pyplot as plt
 from datetime import datetime
 import argparse
-from tb_plot_utils import load_tensorboard_runs, load_model_hyperparams, interpolate_runs_to_dict
-from sklearn.linear_model import LinearRegression
+from results.tb_plot_utils import load_tensorboard_runs, interpolate_runs_to_dict
 import pandas as pd
-import icdlplot
-from utils import DATE_FORMAT, valid_date
+import results.icdlplot as icdlplot
+from results.utils import DATE_FORMAT, valid_date
 
-# --- Konfiguration ---
-BASE_DIR = "."
+# --- Configuration ---
 TAGS_TO_LOAD = ["rollout/ep_rew_mean", "rollout/success_rate", "rollout/side_lying_success_rate", "rollout/ctrl_cost", "rollout/ep_rho_max_mean"]
-N_POINTS = 500  # Auflösung der X-Achse
+N_POINTS = 500  # Resolution of the x axis
 
-def get_model_training_data_aggregated(dates, suffixes, haltungen, tags, xmax):
+# icdlplot.COLORS is a dict over the ages (1/3/6/9), no longer a list. Coloured by position
+# the four entries are exactly the age ramp grey -> tab:orange; anything beyond four curves
+# continues into the tab chain (same order as mimolab).
+PALETTE = list(icdlplot.COLORS.values()) + ["tab:green", "tab:blue", "tab:red", "tab:purple"]
+
+def ink(index, overrides=None):
+    """ The colour of curve 'index': the one picked explicitly, else its position in the palette. """
+    if overrides and index < len(overrides) and overrides[index]:
+        return overrides[index]
+    return PALETTE[index % len(PALETTE)]
+
+def get_model_training_data_aggregated(dates, suffixes, haltungen, tags, xmax, dir='.'):
     """ Expects 'dates', 'suffixes', 'haltungen' and 'tags' of
     equal size. Loads data for each model training. Normalizes and
     fits to a sigmoid. Returns a list matching the size of the
     parameter lists containing entries with normlization statistics
     and sigmoid parameters. """
-    all_model_data = load_tensorboard_runs(base_dir=os.path.abspath(BASE_DIR), tags=tags, date_filter=dates, suffix_filter=suffixes)
+    all_model_data = load_tensorboard_runs(base_dir=os.path.abspath(dir), tags=tags, date_filter=dates, suffix_filter=suffixes)
     # list of individual model training data.
     model_data = []
     n_models = len(dates)
-    x_axis = np.linspace(0, xmax, N_POINTS)
 
     if all_model_data.empty:
         raise ValueError
@@ -58,6 +66,8 @@ def get_model_training_data_aggregated(dates, suffixes, haltungen, tags, xmax):
             'step': steps,
             'std': std,
             'num_runs': num_runs,
+            # The interpolated individual runs, {run_id: values}. Only '--individual' draws them.
+            'runs': df_stats['runs'],
         }
 
         model_data.append(entry)
@@ -65,7 +75,8 @@ def get_model_training_data_aggregated(dates, suffixes, haltungen, tags, xmax):
     return model_data
 
 def plot_data(data, labels: list[str], max_x: int, save_file: str, append_num_runs_to_label: bool=False,
-              legend_title: str=None, ylabel: str="Mean Success Rate", ncol: int=2):
+              legend_title: str=None, ylabel: str="Mean Success Rate", ncol: int=2,
+              colors: list[str]=None, individual: bool=False):
     x_axis = np.linspace(0, max_x, N_POINTS)
 
     # (5.6,3) is the default to use in my thesis for a 2col plot.
@@ -80,14 +91,25 @@ def plot_data(data, labels: list[str], max_x: int, save_file: str, append_num_ru
         values = model_data['value']
         label = labels[model_idx]
 
+        if individual:
+            # One curve per run, no mean and no band. With a single model the curve is named
+            # after its run, with several the model comes first -- otherwise a legend of nothing
+            # but 'run 0' does not say which model each one belongs to.
+            for run_id in sorted(model_data['runs'].keys()):
+                run_label = f"run {run_id}" if len(data) == 1 else f"{label}, run {run_id}"
+                plt.plot(x_axis, model_data['runs'][run_id], label=run_label,
+                         color=ink(color_idx, colors))
+                color_idx += 1
+            continue
+
         if append_num_runs_to_label:
             label += f", {model_data['num_runs']} runs"
 
-        plt.plot(x_axis, values, label=label, color=icdlplot.COLORS[color_idx % len(icdlplot.COLORS)])
+        plt.plot(x_axis, values, label=label, color=ink(color_idx, colors))
         # Prevent drawing over 1.0 or under 0.0 for success rate.
         std_min = np.clip(values - model_data['std'], 0.0, 1.0)
         std_max = np.clip(values + model_data['std'], 0.0, 1.0)
-        plt.fill_between(x_axis, std_min, std_max, alpha=0.15, color=icdlplot.COLORS[color_idx])
+        plt.fill_between(x_axis, std_min, std_max, alpha=0.15, color=ink(color_idx, colors))
         color_idx += 1
 
     if legend_title:
@@ -105,7 +127,7 @@ def plot_data(data, labels: list[str], max_x: int, save_file: str, append_num_ru
 
 # --- Start ---
 if __name__ == "__main__":
-        # 0. Argumente laden. Zeit und Modelsuffix.
+        # 0. Load the arguments: date and model suffix.
     # '--date' and '--suffix' are optional parameters used to filter which training
     # data to include in the plot. '--date' may be specified and is specified followed
     # by a date in 'yy-mm-dd' format. If a date is specified, this date is used in
@@ -124,6 +146,14 @@ if __name__ == "__main__":
                         help="Tag to load. Default: rollout/success_rate.")
     parser.add_argument('--ylabel', type=str, default="Mean Success Rate", help="y label")
     parser.add_argument("--ncol", type=int, default=2, choices=[1,2], help="Width of this (1 or 2)")
+    parser.add_argument("--individual", action='store_true',
+                        help="Draw every seed as its own curve instead of the mean with a std "
+                             "band. --num_runs_in_label has no effect then: the legend names "
+                             "the runs one by one.")
+    parser.add_argument("--colors", type=str, default=None,
+                        help="Comma separated colours, one per model, e.g. "
+                             "'tab:gray,#aa805a,tab:orange'. Empty entries keep the default "
+                             "palette (the icdlplot age ramp, then the tab chain).")
 
     for i in range(1,max_models+1):
         parser.add_argument(f'--date{i}', required=i==1, type=valid_date, help=f"Date of the runs {i}")
@@ -177,4 +207,6 @@ if __name__ == "__main__":
         raise ValueError("No models specified...")
     
     data: pd.DataFrame = get_model_training_data_aggregated(dates, suffixes, haltungen, tags, 1e6)
-    plot_data(data, labels, 1e6, args.name, args.num_runs_in_label, args.legend_title, args.ylabel, args.ncol)
+    colors = [c.strip() or None for c in args.colors.split(',')] if args.colors else None
+    plot_data(data, labels, 1e6, args.name, args.num_runs_in_label, args.legend_title, args.ylabel,
+              args.ncol, colors, args.individual)
