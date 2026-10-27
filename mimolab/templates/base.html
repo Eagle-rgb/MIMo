@@ -39,10 +39,10 @@
     <button class="btn sm" value="close" aria-label="Close">Close</button>
   </form>
   <div class="sheetbody">
-    <p class="hint">matplotlib <code>rcParams</code> for the paper and thesis styles &mdash; every
-      exported PDF and every thesis-styled preview. One <code>key: value</code> per line (YAML, so
-      JSON works too). Saved to <code>.mimolab/paper_rc.yml</code>; the on-screen charts are not
-      affected.</p>
+    <p class="hint">matplotlib <code>rcParams</code> for <em>every</em> figure &mdash; the charts
+      on these pages as well as the exported PDFs, which are the same figure. One
+      <code>key: value</code> per line (YAML, so JSON works too). Saved to
+      <code>.mimolab/paper_rc.yml</code>, on top of <code>results/icdlplot.py</code>.</p>
     <textarea id="styletext" spellcheck="false" rows="10"
               placeholder="lines.linewidth: 2&#10;legend.fontsize: 9&#10;font.serif: [STIXGeneral, DejaVu Serif]"></textarea>
     <div class="chartbar">

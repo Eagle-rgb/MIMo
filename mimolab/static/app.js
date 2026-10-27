@@ -163,26 +163,28 @@
     if (main) drawMain();
   }
 
-  /* The two palettes the renderer uses, mirrored so the swatch beside a label input matches the
-     line it will name. Thesis mode uses the tab palette of results/icdlplot.py. */
-  var SCREEN_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100',
-                       '#e87ba4', '#008300', '#4a3aa7', '#e34948'];
-  // plots.TAB_HEX -- matplotlib's tab cycle, reordered orange / grey / green / blue.
-  var THESIS_COLORS = ['#ff7f0e', '#7f7f7f', '#2ca02c', '#1f77b4',
+  /* The palette the renderer uses, mirrored so the swatch beside a label input matches the line
+     it will name: results/icdlplot.py's CYCLE (22.10.2026 -- it was the tab cycle reordered
+     orange / grey / green / blue before, and there was a second, screen-only palette beside it),
+     then the rest of the tab cycle for a selection wider than the house palette.
+     plots.thesis_colors() is the server's copy and selfcheck compares the two, so an edit in
+     icdlplot.py lands here as a failed check. */
+  var THESIS_COLORS = ['#2a64c9', '#d4531b', '#11907a', '#b98a00', '#6d7686', '#18202b',
                        '#d62728', '#9467bd', '#8c564b', '#e377c2', '#bcbd22', '#17becf'];
 
-  /* The picker. The tab cycle carries its matplotlib name; results/icdlplot.py's age ramp is
-     appended, and age 9 is a note on tab:orange rather than an eleventh colour, because that is
-     exactly what icdlplot maps it to -- two entries would mean two inks for one age. */
-  var TAB_NAMES = ['orange', 'gray', 'green', 'blue', 'red',
-                   'purple', 'brown', 'pink', 'olive', 'cyan'];
-  var AGE_NOTE = { '#ff7f0e': 'age 9' };
-  var AGE_COLORS = [['#808080', 'age 1'], ['#aa805a', 'age 3'], ['#d57f34', 'age 6']];
+  /* The picker. Each house colour carries its name in icdlplot.py and each tab colour its
+     matplotlib name; the age ramp is appended, except for age 1, which *is* icdlplot's SLATE and
+     so is a note on that swatch -- two entries would mean two swatches for one ink. */
+  var THESIS_NAMES = ['icdlplot \u00b7 blue', 'icdlplot \u00b7 orange', 'icdlplot \u00b7 teal',
+                      'icdlplot \u00b7 gold', 'icdlplot \u00b7 slate', 'icdlplot \u00b7 ink',
+                      'tab:red', 'tab:purple', 'tab:brown', 'tab:pink', 'tab:olive', 'tab:cyan'];
+  var AGE_NOTE = { '#6d7686': 'age 1' };
+  var AGE_COLORS = [['#9e795e', 'age 3'], ['#ce7c36', 'age 6'], ['#ff7f0e', 'age 9']];
 
   /* plot_eval_success.AGE_COLORS and RAMP. Mirrored for the same reason THESIS_COLORS is: the
      swatch beside a row has to be the colour that row's bar will come out as. */
-  var BAR_AGE_COLORS = { '1': '#808080', '3': '#aa805a', '6': '#d57f34', '9': '#ff7f0e' };
-  var BAR_RAMP = ['#808080', '#f08a24'];
+  var BAR_AGE_COLORS = { '1': '#6d7686', '3': '#9e795e', '6': '#ce7c36', '9': '#ff7f0e' };
+  var BAR_RAMP = ['#6d7686', '#ff7f0e'];
 
   function mixHex(a, b, t) {
     var pair = [a, b].map(function (hex) {
@@ -246,8 +248,7 @@
   }
 
   function paintSwatches() {
-    var thesis = (document.getElementById('style') || {}).value === 'thesis';
-    var palette = thesis ? THESIS_COLORS : SCREEN_COLORS;
+    var palette = THESIS_COLORS;
     /* Colour follows position, so the swatch is read off the row's current index rather than the
        index the server rendered -- otherwise reordering repaints nothing and the swatches lie.
        A pinned colour wins, and says so with a ring. */
@@ -284,7 +285,7 @@
     pop.className = 'colorpop';
     var entries = THESIS_COLORS.map(function (hex, i) {
       var note = AGE_NOTE[hex];
-      return [hex, 'tab:' + TAB_NAMES[i] + (note ? ' \u00b7 ' + note : '')];
+      return [hex, THESIS_NAMES[i] + (note ? ' \u00b7 ' + note : '')];
     }).concat(AGE_COLORS.map(function (pair) {
       return [pair[0], 'icdlplot \u00b7 ' + pair[1]];
     }));
@@ -365,6 +366,18 @@
     return parts.join('&');
   }
 
+  /* plots.TAG_NOTES, handed over as JSON: how to read the selected metric. Not drawn into the
+     figure -- that is the thesis figure, and a document gets its caption from the document. */
+  function showTagNote(tag) {
+    var note = document.getElementById('tagnote');
+    var blob = document.getElementById('tagnotes');
+    if (!note || !blob) return;
+    var notes = {};
+    try { notes = JSON.parse(blob.textContent || '{}'); } catch (e) { notes = {}; }
+    note.textContent = notes[tag] ? tag + ' \u2014 ' + notes[tag] : '';
+    note.hidden = !notes[tag];
+  }
+
   function drawMain() {
     var img = document.getElementById('mainchart');
     if (!img) return;
@@ -372,10 +385,10 @@
     var tag = (document.getElementById('tagsel') || {}).value || 'rollout/ep_rho_max_mean';
     var agg = (document.getElementById('agg') || {}).checked ? 1 : 0;
     var smooth = (document.getElementById('smooth') || {}).value || 1;
-    var style = (document.getElementById('style') || {}).value || 'screen';
     var band = (document.getElementById('bandsel') || {}).value || 'std';
+    /* No style parameter: there is one style and the server draws every figure in it. */
     var query = base + 'tag=' + encodeURIComponent(tag) + '&aggregate=' + agg +
-                '&smooth=' + smooth + '&style=' + style + '&band=' + band;
+                '&smooth=' + smooth + '&band=' + band;
     ['ylabelin=ylabel', 'xlabelin=xlabel', 'legendloc=legend_loc',
      'legendtitle=legend_title'].forEach(function (pair) {
       var bits = pair.split('=');
@@ -398,11 +411,12 @@
     var colors = colorParams();
     if (colors) query += '&' + colors;
     paintSwatches();
+    showTagNote(tag);
     img.src = chartUrl(query);
     setExportLink(document.getElementById('exportmain'), exportHref(query));
   }
 
-  ['tagsel', 'agg', 'smooth', 'column', 'style', 'bandsel', 'legendloc'].forEach(function (id) {
+  ['tagsel', 'agg', 'smooth', 'column', 'bandsel', 'legendloc'].forEach(function (id) {
     document.addEventListener('change', function (e) {
       if (e.target && e.target.id === id) {
         drawMain();
@@ -629,8 +643,9 @@
 
   var groupPoll = null;
 
-  /* 'kind' is 'group' or 'dcee': same queue, same log, same progress counter -- an embodiment
-     grid just counts through 16x as many runs, so one watcher covers both. */
+  /* 'kind' is 'group', 'dcee', 'cee' or 'render': same queue, same log, same progress counter --
+     an embodiment grid just counts through 16x as many runs, and a render through one episode,
+     so one watcher covers all of them. */
   function watchGroup(jobId, msg, kind) {
     kind = kind || 'group';
     var box = document.getElementById(kind + 'log');
@@ -654,18 +669,22 @@
   }
 
   document.addEventListener('submit', function (e) {
-    var form = e.target.closest('[data-group-form], [data-dcee-form], [data-cee-form]');
+    var form = e.target.closest('[data-group-form], [data-dcee-form], [data-cee-form], ' +
+                                '[data-render-form]');
     if (!form) return;
     e.preventDefault();
     var kind = form.hasAttribute('data-cee-form') ? 'cee'
-             : form.hasAttribute('data-dcee-form') ? 'dcee' : 'group';
+             : form.hasAttribute('data-dcee-form') ? 'dcee'
+             : form.hasAttribute('data-render-form') ? 'render' : 'group';
     var msg = form.querySelector('[data-' + kind + '-msg]');
     var button = form.querySelector('button[type=submit]');
     button.disabled = true;
     msg.textContent = 'Queueing\u2026';
     post('/api/evals/' + kind, new FormData(form)).then(function (data) {
       button.disabled = false;
-      msg.textContent = 'Queued. This runs one environment at a time.';
+      msg.textContent = kind === 'render'
+        ? 'Queued. Every frame is rasterised in software, so this takes a few minutes.'
+        : 'Queued. This runs one environment at a time.';
       watchGroup(data.job.job_id, msg, kind);
     }).catch(function (err) {
       button.disabled = false;

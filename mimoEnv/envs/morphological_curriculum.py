@@ -14,6 +14,15 @@ AGES = [1, 3, 6, 9]
 default so that an MGC run started today is comparable with the ones on disk.
 """
 
+DAYS_PER_MONTH = 30
+""" How '--mgc_start_day' / '--mgc_end_day' convert to the months 'mimoGrowth' grows in.
+
+20.10.2026 A flat 30, not 30.44: it is the convention 'results/mgc_growth_curve.ipynb' already
+used for its "training days" axis, and it makes the default ladder read as whole days -- 1 month
+is day 30, 9 months day 270. Lampl (1993) reports age in days, so that is the unit to set a
+range in when the point is to match one of his infants (Case 1: days 90-218).
+"""
+
 DEFAULT_TOTAL_STEPS = 1_000_000
 """ Fallback budget, used only when the caller has no '--train_for' to offer.
 
@@ -66,7 +75,7 @@ separate choice from its variance.
 """
 
 
-def age_ladder(stages=None):
+def age_ladder(stages=None, start=None, end=None):
     """ The ages an embodiment curriculum steps through, youngest first.
 
     Arguments:
@@ -74,18 +83,30 @@ def age_ladder(stages=None):
             which keeps a run comparable with everything on disk. Any other value spreads that
             many ages evenly over the same interval, so ``stages=30`` approximates continuous
             growth from 1 to 9 months.
+        start (float|None): First age in months. ``None`` is ``AGES[0]``.
+        end (float|None): Last age in months. ``None`` is ``AGES[-1]``.
 
     Returns:
         list[float]: The ages, ascending.
 
     Raises:
-        ValueError: If fewer than two stages are asked for.
+        ValueError: If fewer than two stages are asked for, if a range is given without
+            ``stages`` (the historical ladder is four fixed ages, not a range), or if the range
+            is empty or outside the 0-24 months 'mimoGrowth' covers.
     """
     if stages is None:
+        if start is not None or end is not None:
+            raise ValueError("An age range needs '--mgc_stages': the default ladder is the four "
+                             f"fixed ages {AGES}, which cannot be moved.")
         return list(AGES)
     if stages < 2:
         raise ValueError(f"An age curriculum needs at least two stages, got {stages}.")
-    return [float(age) for age in np.linspace(AGES[0], AGES[-1], stages)]
+    start = float(AGES[0]) if start is None else float(start)
+    end = float(AGES[-1]) if end is None else float(end)
+    if not 0.0 <= start < end <= 24.0:
+        raise ValueError(f"The age range must satisfy 0 <= start < end <= 24 months, got "
+                         f"{start:g} -> {end:g}.")
+    return [float(age) for age in np.linspace(start, end, stages)]
 
 
 def _unit_gamma(rng, cv, n):
@@ -101,7 +122,7 @@ def _unit_gamma(rng, cv, n):
 
 
 def growth_schedule(stages=None, total_steps=DEFAULT_TOTAL_STEPS, interval_cv=0.0, jump_cv=0.0,
-                    seed=0):
+                    seed=0, start=None, end=None):
     """ When each rung of the ladder starts, and at which age.
 
     11.09.2026 The ladder used to be periodic with an even age step. Two independent departures
@@ -123,6 +144,7 @@ def growth_schedule(stages=None, total_steps=DEFAULT_TOTAL_STEPS, interval_cv=0.
         interval_cv (float): CV of the rung durations. 0 is periodic.
         jump_cv (float): CV of the age increments. 0 is the even ladder.
         seed (int): Seeds both draws.
+        start, end (float|None): The age range in months, see :func:`age_ladder`.
 
     Returns:
         tuple[list[int], list]: The start step of every rung (the first is 0) and its age, both
@@ -134,7 +156,7 @@ def growth_schedule(stages=None, total_steps=DEFAULT_TOTAL_STEPS, interval_cv=0.
     if interval_cv < 0 or jump_cv < 0:
         raise ValueError(f"The curriculum CVs must be >= 0, got interval {interval_cv}, "
                          f"jump {jump_cv}.")
-    base = age_ladder(stages)
+    base = age_ladder(stages, start, end)
     n = len(base)
     phase_steps = max(1, total_steps // n)
     rng_jump, rng_interval = (np.random.default_rng(child)
@@ -165,6 +187,7 @@ class _MorphologicalCurriculumBase(BaseCallback):
     Arguments:
         phase_steps (int): Steps per stage.
         stages (int|None): Number of stages, see :func:`age_ladder`. ``None`` uses :data:`AGES`.
+        start, end (float|None): The age range in months, see :func:`age_ladder`.
         verbose (int): 1 prints every swap.
         record_path (str|None): Where to keep the :data:`RECORD_FILE`. ``None`` keeps none.
         record_meta (dict|None): The flags that produced this curriculum, written at the top of
@@ -172,10 +195,10 @@ class _MorphologicalCurriculumBase(BaseCallback):
     """
 
     def __init__(self, phase_steps: int = 250_000, stages=None, verbose: int = 1,
-                 record_path=None, record_meta=None):
+                 record_path=None, record_meta=None, start=None, end=None):
         super().__init__(verbose)
         self.phase_steps = phase_steps
-        self.ages = age_ladder(stages)
+        self.ages = age_ladder(stages, start, end)
         self.current_age: float | None = None
         self.record_path = record_path
         self.record_meta = dict(record_meta or {})
@@ -266,13 +289,13 @@ class _ScheduledCurriculum(_MorphologicalCurriculumBase):
 
     def __init__(self, phase_steps: int = 250_000, stages=None, interval_cv: float = 0.0,
                  jump_cv: float = 0.0, seed: int = 0, verbose: int = 1, record_path=None,
-                 record_meta=None):
+                 record_meta=None, start=None, end=None):
         super().__init__(phase_steps=phase_steps, stages=stages, verbose=verbose,
-                         record_path=record_path, record_meta=record_meta)
+                         record_path=record_path, record_meta=record_meta, start=start, end=end)
         # 'phase_steps * n' rather than the raw budget, so the mean rung is 'phase_steps' exactly
         # and the periodic case is the old integer arithmetic.
         self.rung_starts, self.ages = growth_schedule(
-            stages, phase_steps * len(self.ages), interval_cv, jump_cv, seed)
+            stages, phase_steps * len(self.ages), interval_cv, jump_cv, seed, start, end)
         self.sequence = self._order(self.ages)
 
     def _order(self, ages):
@@ -307,9 +330,9 @@ class StochasticAgeCurriculum(_MorphologicalCurriculumBase):
     """ Sets a uniform random age out of the ladder each `interval` steps. """
 
     def __init__(self, interval: int = 20_000, stages=None, verbose: int = 1, record_path=None,
-                 record_meta=None):
+                 record_meta=None, start=None, end=None):
         super().__init__(phase_steps=interval, stages=stages, verbose=verbose,
-                         record_path=record_path, record_meta=record_meta)
+                         record_path=record_path, record_meta=record_meta, start=start, end=end)
         self._next_age: float = self.ages[0]
 
     def _get_age_for_step(self, step: int) -> float:
@@ -333,6 +356,12 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
     interval_cv = float(getattr(args, "mgc_interval_cv", 0.0) or 0.0)
     jump_cv = float(getattr(args, "mgc_jump_cv", 0.0) or 0.0)
     seed = int(getattr(args, "mgc_seed", 0) or 0)
+    # 20.10.2026 The range in days of age, so a run can cover exactly the window an infant was
+    # measured over (Lampl 1993, Case 1: days 90-218). Unset is 1 -> 9 months, i.e. days 30-270.
+    start_day = getattr(args, "mgc_start_day", None)
+    end_day = getattr(args, "mgc_end_day", None)
+    start = None if start_day is None else float(start_day) / DAYS_PER_MONTH
+    end = None if end_day is None else float(end_day) / DAYS_PER_MONTH
 
     # Raised rather than ignored: a sweep asking for variance on a curriculum without a ladder
     # would otherwise train the unvaried thing under a name that says it is varied.
@@ -345,25 +374,44 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
     # finer curriculum over the same run, never a longer one. At the 1M budget the old hardcoded
     # arithmetic assumed, this is identical (4 rungs -> 250k, 20 rungs -> 50k).
     total_steps = getattr(args, "train_for", 0) or DEFAULT_TOTAL_STEPS
-    n_rungs = len(age_ladder(stages))
+    ladder = age_ladder(stages, start, end)     # validates the range before anything is built
+    n_rungs = len(ladder)
     phase_steps = max(1, total_steps // n_rungs)
 
     record_path = None if save_dir is None else os.path.join(save_dir, RECORD_FILE)
     meta = {"mgc": args.mgc, "mgc_stages": stages, "train_for": int(total_steps),
             "phase_steps": int(phase_steps), "mgc_interval_cv": interval_cv,
-            "mgc_jump_cv": jump_cv, "mgc_seed": seed}
+            "mgc_jump_cv": jump_cv, "mgc_seed": seed,
+            "mgc_start_day": None if start_day is None else float(start_day),
+            "mgc_end_day": None if end_day is None else float(end_day),
+            "days_per_month": DAYS_PER_MONTH}
+
+    # The env is built at '--morph_age'/'--physio_age', 'data.yml' stores those, and both
+    # 'eval_rollover.py' and the 'RollOverEvalCallback' evaluate there. A growth ladder that ends
+    # elsewhere therefore trains its last rung on one body and is scored on another.
+    final = ladder[0] if args.mgc == "inverse" else ladder[-1]
+    if args.mgc in ("growth", "inverse"):
+        for flag in ("morph_age", "physio_age"):
+            fixed = getattr(args, flag, None)
+            if fixed is not None and abs(float(fixed) - final) > 1e-9:
+                print(f"[MGC] WARNING: the curriculum ends at {final:g} months "
+                      f"(day {final * DAYS_PER_MONTH:g}) but --{flag}={fixed:g}; evaluation "
+                      f"and data.yml use --{flag}. Pass --{flag}={final:g} to match.")
 
     if args.mgc == "growth":
         return MorphologicalGrowthCurriculum(phase_steps=phase_steps, stages=stages,
                                              interval_cv=interval_cv, jump_cv=jump_cv, seed=seed,
-                                             record_path=record_path, record_meta=meta)
+                                             record_path=record_path, record_meta=meta,
+                                             start=start, end=end)
     elif args.mgc == "inverse":
         return InverseMorphologicalCurriculum(phase_steps=phase_steps, stages=stages,
                                               interval_cv=interval_cv, jump_cv=jump_cv, seed=seed,
-                                              record_path=record_path, record_meta=meta)
+                                              record_path=record_path, record_meta=meta,
+                                              start=start, end=end)
     elif args.mgc == "stochastic":
         interval = args.mgc_stochastic_interval
         meta.update(phase_steps=int(interval), mgc_stochastic_interval=int(interval))
         return StochasticAgeCurriculum(interval=interval, stages=stages,
-                                       record_path=record_path, record_meta=meta)
+                                       record_path=record_path, record_meta=meta,
+                                       start=start, end=end)
     return None  # Baseline: no Callback

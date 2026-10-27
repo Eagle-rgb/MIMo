@@ -8,10 +8,12 @@ Serial by construction: one MIMo env is ~3.6 GB RSS, so a depth-1 queue is a cor
 constraint, not a tunable.
 """
 
+import hashlib
 import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -182,6 +184,63 @@ def _run_eval(task):
     return payload
 
 
+def render_argv(task):
+    """The illustrations.py command one render job runs.
+
+    Separate from _run_render so the selfcheck can read it without starting an environment: a
+    render is a MuJoCo process of its own, and the flags are the part that can go quietly wrong.
+    """
+    argv = [SETTINGS.python, "mimoEnv/illustrations.py", "--test", "--render_video",
+            f"--load_model={task['model']}",
+            f"--roll_over_starting_position={task['starting_position']}",
+            f"--render_video_filename={task['filename']}"]
+    if task.get("fps"):
+        argv.append(f"--render_fps={task['fps']:g}")
+    if task.get("render_frames"):
+        argv.append("--render_frames")
+    return argv
+
+
+def _run_render(task):
+    """Invoke illustrations.py --test --render_video once and return the video it wrote.
+
+    Popen and a log like the group evaluation: a render is one episode but a slow one -- every
+    frame is software-rasterised -- and the log is the only sign it is alive.
+
+    The video lands in the run directory, because illustrations.py sets 'save_dir' to the
+    checkpoint's own directory under --load_model. That is also where a render started from the
+    console puts it, so the two cannot drift apart.
+    """
+    job_id = task["job_id"]
+    log_path = SETTINGS.log_dir / f"{job_id}.log"
+    save_dir = Path(task["model"]).parent
+    name = task["filename"]
+    argv = render_argv(task)
+
+    env = dict(os.environ, MUJOCO_GL=MUJOCO_GL, PYTHONUNBUFFERED="1")
+    with open(log_path, "w") as log:
+        log.write(" ".join(argv) + "\n\n")
+        log.flush()
+        proc = subprocess.Popen(argv, cwd=SETTINGS.mimo_root, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1)
+        for line in proc.stdout:
+            log.write(line)
+            log.flush()
+        proc.wait()
+
+    video = save_dir / f"{name}.mp4"
+    if not video.exists():
+        tail = ""
+        try:
+            with open(log_path, errors="replace") as fh:
+                tail = "".join(fh.readlines()[-25:])
+        except OSError:
+            pass
+        raise RuntimeError(tail or f"illustrations.py exited with {proc.returncode} "
+                                   f"and wrote no video")
+    return video
+
+
 def _store(task, payload):
     run_id = task["run_id"]
     checkpoint = os.path.basename(task["model"])
@@ -287,6 +346,12 @@ def _loop():
                 except Exception as exc:              # never fail a good job over the cleanup
                     note += f"; could not remove the older evaluation: {exc}"
                 db.execute("UPDATE jobs SET note=? WHERE job_id=?", (note, job_id))
+            elif task.get("kind") == "render":
+                video = _run_render(task)
+                playable(video)                       # transcode now, not on the first view
+                size = video.stat().st_size / 1e6
+                db.execute("UPDATE jobs SET run_path=?, note=? WHERE job_id=?",
+                           (str(video), f"{video.name}, {size:.1f} MB", job_id))
             else:
                 payload = _run_eval(task)
                 _store(task, payload)
@@ -340,6 +405,111 @@ def submit(run_id, checkpoint, episodes=50, goal=None, policy_goal=None,
     start_worker()
     _queue.put(task)
     return dict(db.one("SELECT * FROM jobs WHERE job_id=?", (job_id,)))
+
+
+def submit_render(run_id, checkpoint, starting_position=None, render_frames=False, fps=None):
+    """Queue one 'illustrations.py --test --render_video' on a checkpoint. Returns the job row.
+
+    The posture defaults to the run's own, read from its path -- data.yml never records it, and
+    rendering a prone policy as supine produces a MIMo who simply lies there.
+
+    'fps' is playback only -- one env step is one frame at any rate, and 100 fps is real time.
+    """
+    if SETTINGS.offline:
+        raise RuntimeError("offline mode: rendering is disabled")
+
+    run = db.one("SELECT * FROM runs WHERE run_id=?", (run_id,))
+    if run is None:
+        raise KeyError(run_id)
+    model = str(Path(run["path"]) / checkpoint)
+    if not Path(model).exists():
+        raise FileNotFoundError(model)
+
+    posture = starting_position or run["posture"]
+    if posture not in ("prone", "supine"):
+        raise ValueError(f"no starting position for {run_id}; pass one explicitly")
+
+    fps = float(fps) if fps else None
+    if fps is not None and not 1 <= fps <= 240:
+        raise ValueError(f"fps out of range: {fps:g}")
+
+    # One file per (checkpoint, posture), so a re-render replaces its own video and a second
+    # checkpoint does not overwrite the first -- illustrations.py defaults every render to
+    # 'episode_0.mp4', which is what makes a run directory's videos unidentifiable.
+    filename = f"{Path(checkpoint).stem}_{posture}"
+    job_id = f"render-{time.strftime('%y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+
+    db.execute("""INSERT INTO jobs (job_id, kind, host, cmd, label, run_path, started_at, state)
+                  VALUES (?,?,?,?,?,?,?,?)""",
+               (job_id, "render", "local",
+                f"illustrations.py --test --render_video {checkpoint} ({posture})"
+                + (f" at {fps:g} fps" if fps else ""),
+                f"{run['model_name']} / {checkpoint}", run["path"], time.time(), "queued"))
+
+    task = {"job_id": job_id, "kind": "render", "run_id": run_id, "model": model,
+            "starting_position": posture, "filename": filename, "fps": fps,
+            "render_frames": bool(render_frames)}
+    start_worker()
+    _queue.put(task)
+    return dict(db.one("SELECT * FROM jobs WHERE job_id=?", (job_id,)))
+
+
+def playable(path):
+    """A browser-playable copy of a rendered video, cached in .mimolab/videos/.
+
+    render/utils.py writes the episode through cv2.VideoWriter with the 'mp4v' fourcc, i.e.
+    MPEG-4 Part 2, which no browser decodes in a <video> element -- Firefox reports "No MP4 audio
+    () or video () tracks" on a perfectly good file. Transcoding to H.264 here rather than
+    changing the writer leaves illustrations.py alone and makes the videos already on disk
+    playable too.
+
+    Keyed on (path, mtime, size) like the index, so a re-render transcodes again and nothing else
+    does. Without ffmpeg the original is served: it still downloads, it just may not play.
+    """
+    src = Path(path)
+    try:
+        stat = src.stat()
+    except OSError:
+        return src
+    key = hashlib.sha1(f"{src}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()[:16]
+    out = SETTINGS.video_dir / f"{key}.mp4"
+    if out.exists():
+        return out
+    if not shutil.which("ffmpeg"):
+        return src
+    SETTINGS.video_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".part.mp4")
+    proc = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                           "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                           # The frames are written at an odd size often enough (480x480 is fine,
+                           # a 'keyframes' strip is not) and H.264 needs even dimensions.
+                           "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                           "-movflags", "+faststart", str(tmp)],
+                          capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0 or not tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return src
+    tmp.replace(out)
+    return out
+
+
+def videos_of(run_path):
+    """The rendered videos sitting in a run directory, newest first.
+
+    Anything illustrations.py left there, not only what was rendered from here: a render started
+    from the console writes 'episode_0.mp4' into the same directory and should be listed too.
+    """
+    directory = Path(run_path)
+    if not directory.is_dir():
+        return []
+    found = []
+    for path in sorted(directory.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+        found.append({"name": path.name, "size": path.stat().st_size,
+                      "mtime": path.stat().st_mtime})
+    return found
 
 
 def submit_group(date, posture, model_name, episodes=40, checkpoint="last",
@@ -458,19 +628,26 @@ def cee_json(date, posture, model_name):
 
 
 def group_json(date, posture, model_name):
-    """The most recent --group payload for this experiment, if one was ever produced."""
+    """The most recent --group payload for this experiment, as a job row, if there is one.
+
+    Same shape as sweep_json, because the page links all three the same way: through
+    /api/evals/<job_id>/json, which needs the job id and not just the path.
+    """
     from . import queries
     experiment = queries.experiment(date, posture, model_name)
     if experiment is None:
         return None
     spec = experiment["group_spec"]
-    row = db.one("""SELECT run_path FROM jobs WHERE kind='group' AND state='finished'
-                      AND (cmd LIKE ? OR run_path LIKE ?)
-                    ORDER BY finished_at DESC LIMIT 1""",
-                 (f"%{spec}%" if spec else "%", "%.json"))
-    if row and row["run_path"] and row["run_path"].endswith(".json") \
-            and Path(row["run_path"]).exists():
-        return row["run_path"]
+    if not spec:
+        return None
+    # The spec ends a --group command, where a sweep carries its flags after it. Matching on
+    # '%<spec>%' alone would let '..._age1' pick up the job for '..._age1_metabolicpen34'.
+    row = db.one("""SELECT job_id, run_path, finished_at FROM jobs
+                    WHERE kind='group' AND state='finished' AND run_path LIKE '%.json'
+                      AND (cmd LIKE ? OR cmd LIKE ?)
+                    ORDER BY finished_at DESC LIMIT 1""", (f"%{spec}", f"%{spec} %"))
+    if row and Path(row["run_path"]).exists():
+        return dict(row)
     return None
 
 

@@ -360,7 +360,9 @@ if __name__ == '__main__':
     parser.add_argument('--episode_steps', type=int, default=500, required=False, help="Number of steps per episode.")
     parser.add_argument('--suffix', type=str, required=True, help="Model suffix.")
     parser.add_argument('--date', type=valid_date, required=True, help="Date of the model.")
-    parser.add_argument('--age', type=int, required=True, choices=[6,9], help="Age of the model.")
+    # 22.10.2026 Was choices=[6,9], the ages Kobayashi measured. Ages 1 and 3 have no pattern
+    # data to compare against, but their normalised velocities go into the age plot.
+    parser.add_argument('--age', type=int, required=True, choices=[1,3,6,9], help="Age of the model.")
     parser.add_argument('--model_dir', type=str, default='.', help="Directories to look for models recursively.")
     parser.add_argument('--out', type=str, help="Name of the .csv file being saved. Include the '.csv'.")
     args = parser.parse_args()

@@ -374,6 +374,11 @@ def group_eval_summary(run_ids, threshold=0.75):
     rows = [dict(r) for r in rows]
     if not rows:
         return None
+    # The direction per seed, beside the band over the experiment: the table names each policy's
+    # side, which is the claim a figure about laterality is actually made of.
+    # Not 'side': that column is the side-lying *rate* over episodes, a different measurement.
+    for row in rows:
+        row["roll_side"], row["roll_left"], row["roll_right"] = row_side(row)
     rolled = [r["rolled"] for r in rows]
     steps = [r["steps_mean"] for r in rows if r["steps_mean"] is not None]
 
@@ -392,6 +397,25 @@ def group_eval_summary(run_ids, threshold=0.75):
     }
 
 
+def row_side(row):
+    """('left' | 'right' | 'mixed' | None, n_left, n_right) for one stored evaluation.
+
+    None is "no direction recorded": either the run never rolled, or it was evaluated before
+    08.09.2026, when eval_rollover.py did not yet write the direction. Same rule as
+    eval_rollover._committed_side, which the terminal summary uses -- the page and the table must
+    not disagree about which way a seed rolled.
+    """
+    raw = row.get("raw") if isinstance(row, dict) else row["raw"]
+    try:
+        payload = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return None, None, None
+    left, right = payload.get("left"), payload.get("right")
+    if left is None or right is None or left + right == 0:
+        return None, left, right
+    return ("left" if right == 0 else "right" if left == 0 else "mixed"), left, right
+
+
 def laterality_band(rows, threshold):
     """How many *successful* seeds committed to one side, per run rather than per episode.
 
@@ -408,15 +432,9 @@ def laterality_band(rows, threshold):
         if (row["rolled"] or 0) <= threshold:
             continue
         n_successful += 1
-        raw = row.get("raw") if isinstance(row, dict) else row["raw"]
-        try:
-            payload = json.loads(raw or "{}")
-        except (TypeError, ValueError):
-            continue
-        left, right = payload.get("left"), payload.get("right")
-        if left is None or right is None or left + right == 0:
-            continue
-        sides.append("left" if right == 0 else "right" if left == 0 else "mixed")
+        side, _left, _right = row_side(row)
+        if side is not None:
+            sides.append(side)
     return {
         "side_successful": n_successful,
         "side_known": len(sides),

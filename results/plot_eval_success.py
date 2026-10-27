@@ -43,38 +43,25 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 
-# The house style of results/icdl26_francisco_plots/*.ipynb. Kept identical so a figure produced
-# here can sit next to one produced there in the same document.
-STYLE = {
-    "font.family": "serif",
-    "mathtext.fontset": "cm",
-    "font.size": 10,
-    "axes.labelsize": 10,
-    "axes.titlesize": 12,
-    "xtick.labelsize": 9,
-    "ytick.labelsize": 9,
-    "legend.fontsize": 10,
-    "axes.linewidth": 1.0,
-    "lines.linewidth": 3.0,
-    "figure.dpi": 300,
-    "savefig.dpi": 300,
-    # No "savefig.bbox": "tight" -- see the savefig call: the page has to come out at the width
-    # it was asked for, and tight cropping trims it to whatever the content happens to need.
-}
+import results.icdlplot as icdlplot
 
-# The age palette of the ICDL notebooks, used when every label is one of these ages.
-AGE_COLORS = {
-    '1': "#808080",
-    '3': "#aa805a",
-    '6': "#d57f34",
-    '9': "tab:orange",
-}
-# Otherwise interpolate the same grey -> orange ramp across however many bars there are.
-RAMP = ("#808080", "#f08a24")
+# 22.10.2026 icdlplot.py sets savefig.bbox='tight', which crops the page down to whatever the
+# content happens to need -- and --panel_width x --height is exactly what has to come out, so that
+# \includegraphics needs no scale factor. Pinned here rather than left unset, because
+# savefig(bbox_inches=None) only means "use the rcParam". Same line as plot_dcee_grid.py.
+matplotlib.rcParams['savefig.bbox'] = None
+
+# icdlplot.COLORS is keyed by the age as an int; a bar label is whatever string came off the
+# command line. Keyed on the string here, because that is what bar_colors is handed -- as ints
+# the lookup silently missed and every age figure fell back to the ramp below.
+AGE_COLORS = {str(age): colour for age, colour in icdlplot.COLORS.items()}
+
+# Otherwise interpolate the same ramp across however many bars there are: icdlplot's two age ends,
+# so a bar chart of anything else sits in the same two inks as the age figures.
+RAMP = (icdlplot.COLORS[1], icdlplot.COLORS[9])
 
 POSTURES = ('supine', 'prone')
 DEFAULT_THRESHOLD = 0.75
-
 
 # One cell of an embodiment sweep, as a source. The CEE writes four cells into a single payload
 # (one per coupled age), and each is a bar -- so the source is a file *and* an index into it.
@@ -400,15 +387,14 @@ def main():
                   f"({percentage(rates, args.threshold):5.1f} %)   "
                   f"mean roll rate {np.mean(rates) * 100:5.1f} %")
 
-    matplotlib.rcParams.update(STYLE)
     fig = draw(data, labels, args)
     directory = os.path.dirname(os.path.abspath(args.out))
     if directory:
         os.makedirs(directory, exist_ok=True)
     # Placed at its requested size, not cropped to the content: --panel_width x --height is what
     # \includegraphics then needs no scale factor for. constrained_layout already keeps the
-    # labels inside, so there is nothing for a tight box to rescue. (Note bbox_inches=None would
-    # mean "use the rcParam", which is why that key is absent from STYLE rather than set here.)
+    # labels inside, so there is nothing for a tight box to rescue -- see the savefig.bbox line
+    # at the top of the file.
     fig.savefig(args.out, dpi=300)
     print(f"\nwritten: {args.out}")
 

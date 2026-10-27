@@ -14,6 +14,11 @@ import sys
 
 EPS=1e-6
 
+# 20.10.2026 Playback rate of the test videos, and the default of '--render_fps'. One env step is
+# 10 ms, so 100 fps is real time and 60 plays the roll at 0.6x. 60 is what every video written
+# before today used, so it is kept as the default and old and new renders stay comparable.
+DEFAULT_RENDER_FPS = 60
+
 def create_renderer(model):
     """ Creates mujoco render object. """
     renderer = mujoco.Renderer(model, height=240, width=240)
@@ -33,6 +38,73 @@ def create_top_down_camera(roll_over_starting_position='prone'):
     # the screen for supine starting position
     cam.azimuth = 180 if roll_over_starting_position=='supine' else 0
     return cam
+
+# 20.10.2026 How far the video camera stands back, as a multiple of 'model.stat.extent'. At
+# fovy 45 it sees 2 * factor * extent * tan(fovy/2) = 0.83 * extent either side of what it looks
+# at, i.e. 0.61 m at age 9. The camera does not move, so that has to cover MIMo's whole journey,
+# not just his size: measured over three evaluation episodes each of the supine ep100 baseline
+# and a prone missing-limb run, the furthest any part of him gets from the spot he was lying on
+# at reset is 0.51 m before the roll is done. It is a multiple rather than a length because the
+# extent shrinks with '--morph_age', so a younger MIMo is framed the same way.
+VIDEO_CAMERA_DISTANCE_FACTOR = 2.0
+
+
+def create_video_camera(model, data, azimuth=90, elevation=-45,
+                        distance_factor=VIDEO_CAMERA_DISTANCE_FACTOR):
+    """ Returns the free [mujoco.MjvCamera] the test videos are filmed with.
+
+    **The camera is static.** 'lookat' is set once, here, to where MIMo is lying when the camera
+    is built -- call it after the reset -- and nothing moves it afterwards, so the floor stays
+    put and the video shows how far he actually travels. That is what the distance pays for; see
+    'VIDEO_CAMERA_DISTANCE_FACTOR'.
+
+    20.10.2026 The videos used to come from the environment's own renderer, i.e. gymnasium's
+    default free camera, which sits at exactly 'model.stat.extent' (0.74 m at age 9). At fovy 45
+    that shows 0.61 m of the scene while MIMo spans 0.64 m between his geom centres alone, so his
+    head and his feet were cut off in every single frame. Azimuth and elevation are the ones that
+    camera used, so the viewpoint is unchanged; the distance and the aim are not.
+    """
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.fixedcamid = -1
+    cam.azimuth = azimuth
+    cam.elevation = elevation
+    cam.distance = distance_factor * model.stat.extent
+    cam.lookat[:] = get_mimo_center(model, data)
+    return cam
+
+
+def create_video_renderer(model, size=480):
+    """ Creates the mujoco render object for the test videos.
+
+    'create_renderer' hardcodes 240x240, which is half the video resolution.
+    """
+    return mujoco.Renderer(model, height=size, width=size)
+
+
+def get_mimo_center(model, data):
+    """ Returns the centre of MIMo's bounding box in world coordinates, as an (x, y, z) array.
+
+    Only MIMo's own geoms count: body 0 is the worldbody, i.e. exactly the floor and the skybox,
+    so 'geom_bodyid != 0' is the test for "this belongs to MIMo". 'get_surrounding_rect_center'
+    below averages 'data.xpos' over *all* bodies instead, the worldbody at the origin included,
+    and ignores z. That is close enough for the top-down stills, which are in the thesis with
+    that framing already, so it is left alone.
+    """
+    positions = data.geom_xpos[model.geom_bodyid != 0]
+    return (positions.min(axis=0) + positions.max(axis=0)) / 2.0
+
+
+def render_video_frame(data, renderer, cam):
+    """ Renders and returns the RGB array of MIMo for one video frame.
+
+    Deliberately does not touch the camera -- unlike 'render_top_down', which re-aims 'lookat'
+    at MIMo on every frame. A camera that follows him hides the translation: he rolls on the
+    spot and the floor slides past instead.
+    """
+    renderer.update_scene(data, camera=cam)
+    return renderer.render()
+
 
 def get_surrounding_rect_center(data):
     """ Returns the center of the rectangle that is the projection
@@ -104,7 +176,7 @@ def evaluation_img(env, up='side2', down='top'):
         img[:240,480:,:] = view_binocular(env)
     return img.astype(np.uint8)
 
-def evaluation_video(images, save_name=None, frame_rate=60, resolution=((720,480))):
+def evaluation_video(images, save_name=None, frame_rate=DEFAULT_RENDER_FPS, resolution=((720,480))):
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
     video = cv2.VideoWriter(save_name, fourcc, frame_rate, resolution)
     for img in images:

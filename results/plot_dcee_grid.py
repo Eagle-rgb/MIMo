@@ -32,7 +32,7 @@ import numpy as np
 # The house style, applied on import. Layered over by --rcparams so that mimolab can hand this
 # script the rcParams from its Settings dialog and get the same figure it shows on screen.
 try:
-    from results import icdlplot                          # noqa: F401  (sets rcParams)
+    import results.icdlplot as icdlplot                          # noqa: F401  (sets rcParams)
     COLORS = icdlplot.COLORS
 except ImportError:                                       # run from inside results/
     import icdlplot                                       # noqa: F401
@@ -115,10 +115,12 @@ def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, tit
         ax.set_ylabel("Actuation Age [months]")
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
+    # 22.10.2026 icdlplot turns on a horizontal grid for every axes; between cells it only adds noise.
+    ax.grid(False)
     if title:
-        ax.set_title(title, bbox=dict(facecolor='#f0f0f0', edgecolor='none',
+        ax.set_title(title, bbox=dict(facecolor=icdlplot.SUNK, edgecolor='none',
                                       boxstyle='round,pad=0.3'),
-                     color='#333333')
+                     color=icdlplot.INK)
 
 def plot(axes, panels, cmap, titles, metric='successful', threshold=0.75):
     """ Draws all DCEE grids.
@@ -132,22 +134,6 @@ def plot(axes, panels, cmap, titles, metric='successful', threshold=0.75):
     for index, ((cells, ages, source, _posture), ax) in enumerate(zip(panels, axes)):
         draw_panel(ax, cells, ages, source, cmap, metric, threshold,
                 label_axes=(index == 0), title=titles[index] if index < len(titles) else '')
-
-def draw_colorbar(fig, axes, panels, cmap, cbar_label=None, metric='successful', cbar_fraction=None, labelpad=2, shrink=1.0):
-    mappable = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=100))
-    mappable.set_array([])
-    label = cbar_label or ("Mean Roll Rate [%]" if metric == 'roll_rate'
-                                else "Success Rate [%]")
-    fraction = (cbar_fraction if cbar_fraction is not None
-                else (0.05 if len(panels) == 1 else 0.02))
-    cbar = fig.colorbar(mappable, ax=axes, orientation='vertical', fraction=fraction,
-                        location='right', pad=0.01, shrink=shrink)
-    # The notebook pulls the label onto the bar with labelpad=-20; at a single-panel width
-    # that lands it on top of the 0%/100% ticks, so it sits just clear of them instead.
-    cbar.set_label(label, rotation=90, labelpad=labelpad)
-    cbar.outline.set_visible(False)
-    cbar.set_ticks([0, 100])
-    cbar.set_ticklabels(['0%', '100%'])
 
 def main():
     matplotlib.use('Agg')
@@ -212,7 +198,11 @@ def main():
     plot(axes, panels, cmap, titles, args.metric, args.threshold)
 
     if not args.no_colorbar:
-        draw_colorbar(fig, axes, panels, cmap, args.cbar_label, args.metric, args.cbar_fraction)
+        # icdlplot's default label is the success rate; --metric=roll_rate is a different
+        # quantity and has to say so, so the label is resolved here rather than left to default.
+        label = args.cbar_label or ("Mean Roll Rate [%]" if args.metric == 'roll_rate'
+                                    else "Success Rate [%]")
+        icdlplot.draw_colorbar(fig, axes, panels, cmap, label, args.cbar_fraction, shrink=0.7)
 
     if args.title:
         fig.suptitle(args.title)

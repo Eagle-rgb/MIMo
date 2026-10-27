@@ -94,6 +94,79 @@
         {% endif %}
       </div>
 
+      <div class="panel">
+        <h2>Render</h2>
+        <p class="sub">Runs <code>illustrations.py --test --render_video</code> &mdash; one episode
+          of this policy, written into the run directory. Same queue as the evaluation.</p>
+        {% if not run.checkpoint_list %}
+          <div class="empty" style="padding:1.2rem"><b>No checkpoints saved.</b>Nothing to render yet.</div>
+        {% else %}
+        <form class="form" data-render-form>
+          <input type="hidden" name="run_id" value="{{ run.run_id }}">
+          <div class="fieldrow">
+            <div class="field">
+              <label for="rck">Checkpoint</label>
+              <select id="rck" name="checkpoint">
+                {% for c in run.checkpoint_list %}<option value="{{ c }}" {% if loop.last %}selected{% endif %}>{{ c }}</option>{% endfor %}
+              </select>
+            </div>
+            <div class="field">
+              <label for="rpos">Starting position</label>
+              <select id="rpos" name="starting_position">
+                <option value="supine" {% if run.posture == 'supine' %}selected{% endif %}>supine</option>
+                <option value="prone" {% if run.posture == 'prone' %}selected{% endif %}>prone</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rfps">Playback</label>
+              <select id="rfps" name="fps">
+                <option value="100">100 fps &mdash; real time</option>
+                <option value="60" selected>60 fps &mdash; 0.6&times;</option>
+                <option value="30">30 fps &mdash; 0.3&times;</option>
+                <option value="15">15 fps &mdash; 0.15&times;</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rframes">Key frames</label>
+              <select id="rframes" name="render_frames">
+                <option value="0">video only</option>
+                <option value="1">video + --render_frames</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <button class="btn primary sm" type="submit">Queue render</button>
+            <span class="hint mono" style="font-size:.68rem;color:var(--ink-faint)" data-render-msg></span>
+          </div>
+        </form>
+        <p class="hint">The posture defaults to the one this run trained in &mdash; rendering a
+          prone policy as supine produces a MIMo who lies there. The file is named after the
+          checkpoint and the posture, so it replaces only its own earlier render. One simulation
+          step is 10&nbsp;ms, so 100&nbsp;fps is real time; every step is written as a frame
+          whatever the rate, and a slower one only stretches the playback.</p>
+        <div id="renderlog" hidden>
+          <pre class="log" data-render-log>&hellip;</pre>
+        </div>
+        {% endif %}
+
+        {% if videos %}
+        <div class="videos">
+          {% for v in videos %}
+          <figure class="videoitem">
+            {# 20.10.2026 'v' is the file's mtime and is what makes a re-render visible. The page
+               reloads itself when the job finishes, but name and run id are unchanged, so without
+               it the browser replays the video it already has under that URL -- which is how a
+               fixed camera still looked cut off. #}
+            <video controls preload="metadata"
+                   src="/api/video/{{ run.run_id|urlencode }}?name={{ v.name|urlencode }}&amp;v={{ v.mtime|int }}"></video>
+            <figcaption class="mono runmeta">{{ v.name }}
+              &middot; {{ (v.size / 1e6)|round(1) }} MB &middot; {{ human_age(v.mtime) }}</figcaption>
+          </figure>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+
       {% if run.evals %}
       <div class="panel">
         <h2>Results</h2>
@@ -139,7 +212,9 @@
         <div>
           <div class="chart"><img alt="{{ tag }}"
             data-chart="/api/plot/curve.png?tag={{ tag|urlencode }}&amp;aggregate=1{% for s in siblings %}&amp;run={{ s.run_id|urlencode }}{% endfor %}"></div>
-          <div class="chartbar end"><a class="btn sm" data-export download href="#">Export PDF</a></div>
+          <div class="chartbar"><span class="mono" style="font-size:.7rem">{{ tag }}</span>
+            <span class="spacer"></span><a class="btn sm" data-export download href="#">Export PDF</a></div>
+          {% if tag_notes.get(tag) %}<p class="hint">{{ tag }} &mdash; {{ tag_notes[tag] }}</p>{% endif %}
         </div>
         {% endif %}
       {% endfor %}

@@ -9,6 +9,9 @@ data.yml, a guard rail that stopped guarding.
 import json
 import os
 import re
+import struct
+import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -347,14 +350,18 @@ def _charts():
     rows, _ = queries.search({}, limit=6)
     run_ids = [r["run_id"] for r in rows]
     sizes = []
+    # Both themes render, and both render the same figure: there is one style since 22.10.2026,
+    # the paper one, so the app's dark mode stops at the edge of the graphic.
     for theme in ("light", "dark"):
         png = plots.curve(run_ids, indexer.HEADLINE_TAG, theme=theme)
         assert png.startswith(b"\x89PNG"), "not a PNG"
         assert len(png) > 5000, f"suspiciously small chart ({len(png)} bytes)"
-        sizes.append(len(png) // 1024)
+        sizes.append(png)
+    assert sizes[0] == sizes[1], "the dark theme drew a different figure than the light one"
     grid = plots.age_grid(queries.age_grid({}), theme="light")
     assert grid.startswith(b"\x89PNG")
-    return f"curve {sizes[0]}k light / {sizes[1]}k dark, age grid {len(grid) // 1024}k"
+    return (f"curve {len(sizes[0]) // 1024}k, identical in both themes, "
+            f"age grid {len(grid) // 1024}k")
 
 
 @check("PDF export is vector, exactly the requested width, and paper-styled")
@@ -362,7 +369,7 @@ def _pdf_export():
     rows, _ = queries.search({}, limit=12)
     run_ids = [r["run_id"] for r in rows]
 
-    for column, (inches, _height) in plots.COLUMN_WIDTHS.items():
+    for column, (inches, _height) in plots.THESIS_SIZES.items():
         with plots.render_as("pdf", column):
             data = plots.curve(run_ids, indexer.HEADLINE_TAG, theme="light", aggregate=True)
         assert data.startswith(b"%PDF"), "not a PDF"
@@ -383,7 +390,7 @@ def _pdf_export():
     # PNG rendering must be untouched by all of this.
     png = plots.curve(run_ids, indexer.HEADLINE_TAG)
     assert png.startswith(b"\x89PNG"), "PNG output broke"
-    return (", ".join(f"{c} {w} in" for c, (w, _) in plots.COLUMN_WIDTHS.items())
+    return (", ".join(f"{c} {w} in" for c, (w, _) in plots.THESIS_SIZES.items())
             + "; TrueType embedded, PNG unaffected")
 
 
@@ -408,7 +415,7 @@ def _thesis():
 
     overrides = {s["key"]: f"Series {i}" for i, s in enumerate(series[:3], start=1)}
     for column, size in plots.THESIS_SIZES.items():
-        with plots.render_as("pdf", column, style="thesis"):
+        with plots.render_as("pdf", column):
             data = plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True, band="std",
                                label_overrides=overrides, ylabel="Mean Success Rate")
         assert data.startswith(b"%PDF")
@@ -418,16 +425,29 @@ def _thesis():
         # Placed at its final size: \includegraphics must not need a width= to rescale it.
         assert abs(width - size[0] * 72) < 1.5 and abs(height - size[1] * 72) < 1.5, \
             f"{column}: {width:.0f}x{height:.0f} pt, expected {size[0] * 72:.0f}x{size[1] * 72:.0f}"
-    return (f"single {plots.THESIS_SIZES['single']} in, double {plots.THESIS_SIZES['double']} in; "
-            f"{len(overrides)} labels applied")
+
+        # 22.10.2026 The PNG on the page is that same page, rasterised -- same size, same style.
+        # It used to be a differently styled, differently proportioned chart, so what the browser
+        # showed was never what the export wrote.
+        with plots.render_as("png", column):
+            png = plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True, band="std",
+                              label_overrides=overrides, ylabel="Mean Success Rate")
+        assert png.startswith(b"\x89PNG")
+        px = struct.unpack(">II", png[16:24])
+        want = (round(size[0] * plots.PREVIEW_DPI), round(size[1] * plots.PREVIEW_DPI))
+        assert max(abs(px[0] - want[0]), abs(px[1] - want[1])) <= 2, \
+            f"{column}: preview is {px[0]}x{px[1]} px, the page is {want[0]}x{want[1]}"
+    return (f"single {plots.THESIS_SIZES['single']} in, double {plots.THESIS_SIZES['double']} in, "
+            f"preview and export identical; {len(overrides)} labels applied")
 
 
-@check("the legend goes where it is told, in every style")
+@check("the legend goes where it is told, in the preview as in the export")
 def _legend():
     """The control used to be read on the thesis path alone.
 
     Choosing "upper left" for a screen chart or a plain PDF export left the legend below the axes
-    and looked like a broken setting. The legend title had the same gap.
+    and looked like a broken setting. The legend title had the same gap. There is one style since
+    22.10.2026, so what this now guards is that the PNG and the PDF agree.
     """
     rows, _ = queries.search({}, limit=12)
     run_ids = [r["run_id"] for r in rows]
@@ -445,11 +465,11 @@ def _legend():
     seen = {}
     try:
         plots._emit = spy
-        for style, fmt in (("screen", "png"), ("screen", "pdf"), ("thesis", "pdf")):
-            with plots.render_as(fmt, "single" if fmt == "pdf" else None, style=style):
+        for fmt in ("png", "pdf"):
+            with plots.render_as(fmt, "single"):
                 plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True,
                             legend_title="Learning rate", legend_loc="upper left")
-            seen[f"{style}/{fmt}"] = dict(captured)
+            seen[fmt] = dict(captured)
     finally:
         plots._emit = real_emit
 
@@ -459,30 +479,44 @@ def _legend():
         assert got["loc"] == 2, f"{name}: loc {got['loc']}, expected 2 (upper left)"
         assert got["title"] == "Learning rate", f"{name}: no legend title"
 
-    # Without an explicit placement the default is unchanged: below/outside, never over the data.
-    with plots.render_as("png", None, style="screen"):
+    # Without an explicit placement matplotlib picks the spot ("best", code 0), inside the axes.
+    with plots.render_as("png", "single"):
         try:
             plots._emit = spy
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True)
         finally:
             plots._emit = real_emit
-    assert captured["loc"] != 2, "an unset placement should keep the legend below the axes"
+    assert captured["loc"] != 2, "an unset placement should not land on the explicit one"
 
     return f"upper left honoured in {', '.join(sorted(seen))}"
 
 
-@check("thesis figures use the icdlplot style and the tab palette")
+@check("thesis figures use the icdlplot style, palette and chrome")
 def _tab_palette():
+    import importlib.util
+    import matplotlib
     import matplotlib.colors as mcolors
-    assert plots.TAB_COLORS[:4] == ["tab:orange", "tab:gray", "tab:green", "tab:blue"], \
-        "the first four series are not orange / grey / green / blue"
-    for name, hexval in zip(plots.TAB_COLORS, plots.TAB_HEX):
-        assert mcolors.to_hex(name) == hexval, f"{name} is not {hexval}"
+    # The palette is read from icdlplot.py, not restated here -- a figure drawn by the app and one
+    # drawn by a results/ script have to be in the same inks. Executed inside an rc_context,
+    # because the module sets rcParams on import.
+    with matplotlib.rc_context():
+        spec = importlib.util.spec_from_file_location("selfcheck_icdlplot", plots.ICDL_PATH)
+        icdlplot = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(icdlplot)
+    cycle = [mcolors.to_hex(c) for c in icdlplot.CYCLE]
+    ages = {int(age): mcolors.to_hex(c) for age, c in icdlplot.COLORS.items()}
+    assert plots.thesis_colors()[:len(cycle)] == cycle, \
+        f"the thesis palette starts {plots.thesis_colors()[:len(cycle)]}, icdlplot says {cycle}"
+    assert plots.age_colors() == ages, \
+        f"the age ramp is {plots.age_colors()}, icdlplot says {ages}"
     # static/app.js paints the label editor's swatches from its own copy of this list; if the two
     # drift, swatch i names a different line than the chart draws.
     js = (Path(__file__).resolve().parent / "static" / "app.js").read_text()
     block = js.split("THESIS_COLORS =", 1)[1].split("];", 1)[0]
-    assert all(h in block for h in plots.TAB_HEX), "app.js swatches do not match TAB_HEX"
+    assert all(h in block for h in plots.thesis_colors()), \
+        "app.js swatches do not match plots.thesis_colors()"
+    for colour in plots.age_colors().values():
+        assert colour in js, f"app.js does not offer the age ink {colour}"
 
     # The style is icdlplot's, executed from the file rather than restated, so the two cannot
     # drift -- editing lines.linewidth there must reach the app with no edit here.
@@ -499,7 +533,37 @@ def _tab_palette():
     assert "savefig.bbox" in icdl and rc["savefig.bbox"] is None, \
         f"savefig.bbox is {rc.get('savefig.bbox')!r}; tight cropping would resize the page"
     assert rc["pdf.fonttype"] == 42, "Type 3 fonts would reach the thesis template"
-    return f"{len(plots.TAB_COLORS)} tab colours, lines.linewidth {rc['lines.linewidth']}"
+
+    # The chrome is the rcParams', not the app's: a paper figure that framed its axes on all four
+    # sides, or drew its own grid, would not sit beside a figure from results/ on the page.
+    with plots.render_as("pdf", column="single"):
+        fig, ax = plots._figure()
+        try:
+            assert not ax.spines["top"].get_visible() and not ax.spines["right"].get_visible(), \
+                "a paper figure is framed on all four sides"
+            assert all(not line.get_visible() for line in ax.xaxis.get_gridlines()), \
+                "the grid is not horizontal only"
+            ygrid = ax.yaxis.get_gridlines()
+            assert ygrid and ygrid[0].get_visible(), "no horizontal grid to read the values off"
+            assert mcolors.to_hex(ygrid[0].get_color()) == mcolors.to_hex(rc["grid.color"]), \
+                f"the grid is {ygrid[0].get_color()}, the style says {rc['grid.color']}"
+        finally:
+            plots.plt.close(fig)
+
+    # paper_rc() travels to results/plot_dcee_grid.py as JSON on its command line, and
+    # 'axes.prop_cycle' is a Cycler: json.dumps refused it outright and no grid was drawn at all.
+    sent = json.loads(plots.rc_json())
+    assert "axes.prop_cycle" in sent and sent["axes.prop_cycle"].startswith("cycler("), \
+        "the series palette did not survive the trip to the plotting script"
+    with matplotlib.rc_context():
+        matplotlib.rcParams.update(sent)                       # raises if a value is not valid
+        assert matplotlib.rcParams["axes.prop_cycle"] == rc["axes.prop_cycle"], \
+            "the cycler did not come back as the one it was sent as"
+    for key, value in rc.items():
+        if key not in sent and value is not None:
+            raise AssertionError(f"{key} was dropped on the way to the plotting script")
+    return (f"{len(plots.thesis_colors())} series colours, "
+            f"lines.linewidth {rc['lines.linewidth']}")
 
 
 @check("a custom figure size overrides the column, within limits")
@@ -512,7 +576,7 @@ def _custom_size():
     assert plots.clamp_size(4.0, None)[0] == 4.0, "a width alone should imply a height"
 
     size = (4.6, 2.3)
-    with plots.render_as("pdf", "single", style="thesis", size=size):
+    with plots.render_as("pdf", "single", size=size):
         data = plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True)
     box = [float(v) for v in re.search(rb"/MediaBox\s*\[([\d.\s-]+)\]", data).group(1).split()]
     assert abs(box[2] - size[0] * 72) < 1.5 and abs(box[3] - size[1] * 72) < 1.5, \
@@ -542,11 +606,11 @@ def _legend_order():
     wanted = list(reversed(keys))
     try:
         plots._emit = spy
-        with plots.render_as("png", None, style="thesis"):
+        with plots.render_as("png", None):
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True,
                         label_overrides=overrides, order=wanted)
         reordered = list(captured["labels"])
-        with plots.render_as("png", None, style="thesis"):
+        with plots.render_as("png", None):
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True,
                         label_overrides=overrides)
         default = list(captured["labels"])
@@ -563,9 +627,12 @@ def _legend_order():
 @check("a series colour can be pinned, and only from the picker's own list")
 def _pinned_colors():
     import matplotlib.colors as mcolors
-    assert plots.AGE_COLORS[9] == plots.TAB_HEX[0], \
-        "icdlplot maps age 9 to tab:orange -- a separate entry would give one age two inks"
-    assert plots.valid_color("#AA805A") == "#aa805a", "the picker's own colours must pass"
+    assert plots.age_colors()[9] == mcolors.to_hex("tab:orange"), \
+        "icdlplot ends its age ramp at tab:orange"
+    assert plots.picker_colors().count(plots.age_colors()[1]) == 1, \
+        "age 1 is icdlplot's SLATE -- a second entry would give one ink two swatches"
+    assert plots.valid_color(plots.age_colors()[6].upper()) == plots.age_colors()[6], \
+        "the picker's own colours must pass"
     for junk in ("red", "#123456", "'; rm -rf", "", None):
         assert plots.valid_color(junk) is None, f"{junk!r} should not reach matplotlib"
 
@@ -587,10 +654,10 @@ def _pinned_colors():
 
     try:
         plots._emit = spy
-        with plots.render_as("png", None, style="thesis"):
+        with plots.render_as("png", None):
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True, color_overrides=pinned)
         drawn = list(captured["lines"])
-        with plots.render_as("png", None, style="thesis"):
+        with plots.render_as("png", None):
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True)
         default = list(captured["lines"])
     finally:
@@ -651,7 +718,7 @@ def _style_settings():
         run_ids = [r["run_id"] for r in rows]
         try:
             plots._emit = spy
-            with plots.render_as("pdf", "single", style="thesis"):
+            with plots.render_as("pdf", "single"):
                 plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True)
             plots.curve(run_ids, indexer.HEADLINE_TAG, aggregate=True)
         finally:
@@ -821,13 +888,15 @@ def _superseded():
     return f"{len(listed)} offered, {len(older)} older copies kept on disk but not offered"
 
 
-@check("a stored --group payload can be fetched as a file")
+@check("a stored --group payload opens raw and downloads under a readable name")
 def _payload_download():
-    """The JSON eval_rollover.py wrote is kept permanently and is reachable by name.
+    """The JSON eval_rollover.py wrote is kept permanently and is reachable two ways.
 
-    It is the input for anything done by hand in a notebook, so it must be both findable on disk
-    (the path is printed beside each evaluation) and downloadable under a name that says which
-    experiment it is -- 'group-260908-151843-60a45b.json' says nothing.
+    It is the input for anything done by hand in a notebook, so it must be findable on disk (the
+    path is printed beside each evaluation) and downloadable under a name that says which
+    experiment it is -- 'group-260908-151843-60a45b.json' says nothing. Plain, it is served
+    inline instead, so that reading the raw payload is a click and not a trip through the
+    downloads folder.
     """
     from fastapi.testclient import TestClient
     from . import app as appmod
@@ -839,13 +908,18 @@ def _payload_download():
     assert Path(entry["run_path"]).exists(), "the listed payload is not on disk"
 
     client = TestClient(appmod.app)
-    response = client.get(f"/api/evals/{entry['job_id']}/json")
-    assert response.status_code == 200, response.status_code
-    disposition = response.headers.get("content-disposition", "")
+    raw = client.get(f"/api/evals/{entry['job_id']}/json")
+    assert raw.status_code == 200, raw.status_code
+    inline = raw.headers.get("content-disposition", "")
+    assert "inline" in inline, f"the raw payload would not open in the browser: {inline}"
+    assert raw.json().get("rows"), "the served payload has no rows"
+    assert raw.json() == json.loads(Path(entry["run_path"]).read_text()), \
+        "the served payload is not the file on disk"
+
+    download = client.get(f"/api/evals/{entry['job_id']}/json?download=1")
+    disposition = download.headers.get("content-disposition", "")
     assert "attachment" in disposition and ".json" in disposition, disposition
     assert "group-" not in disposition, f"the download kept the opaque job id: {disposition}"
-    payload = json.loads(Path(entry["run_path"]).read_text())
-    assert payload.get("rows"), "the payload has no rows"
 
     missing = client.get("/api/evals/does-not-exist/json")
     assert missing.status_code == 404, missing.status_code
@@ -1155,6 +1229,152 @@ def _offline():
     finally:
         SETTINGS.offline = False
     return "evaluation and the figure style refuse to write"
+
+
+@check("each seed's roll direction is named beside its roll rate")
+def _per_seed_side():
+    """The Seeds table says left or right per policy, from the same rule as the terminal summary.
+
+    The band over the experiment (n_left / n_right) is a count; the table is the claim it is made
+    of, and a laterality figure is built per seed. The key is 'roll_side' and not 'side', which is
+    an evals column already -- the side-lying *rate* over episodes, a different measurement.
+    """
+    def payload(left, right):
+        return json.dumps({"left": left, "right": right})
+
+    cases = [
+        ({"raw": payload(40, 0)}, "left"),
+        ({"raw": payload(0, 40)}, "right"),
+        ({"raw": payload(22, 18)}, "mixed"),
+        ({"raw": payload(0, 0)}, None),        # evaluated, never rolled
+        ({"raw": None}, None),                 # evaluated before 08.09.2026
+        ({"raw": "{not json"}, None),
+    ]
+    for row, expected in cases:
+        assert queries.row_side(row)[0] == expected, (row, expected)
+
+    # eval_rollover.py decides the same thing for the terminal table; the two must not disagree.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from mimoEnv.eval_rollover import _committed_side
+    for row, expected in cases:
+        try:
+            parsed = json.loads(row["raw"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        assert _committed_side(parsed) == expected, (parsed, expected)
+
+    # And the summary carries it per row without overwriting the side-lying rate.
+    everything = evals.group_jsons(limit=1)
+    if not everything:
+        return "rule verified; no stored evaluation to read a real summary from"
+    payload_rows = json.loads(Path(everything[0]["run_path"]).read_text()).get("rows", [])
+    run_ids = []
+    for row in payload_rows:
+        found = db.one("SELECT run_id FROM runs WHERE path=?", (str(Path(row["model"]).parent),))
+        if found:
+            run_ids.append(found["run_id"])
+    summary = queries.group_eval_summary(run_ids) if run_ids else None
+    if not summary:
+        return "rule verified; the stored payload's runs are not in the index"
+    for row in summary["rows"]:
+        assert "roll_side" in row, "the summary rows carry no direction"
+        assert row["side"] is None or isinstance(row["side"], float), \
+            "the side-lying rate was overwritten by the direction"
+    named = [r["roll_side"] for r in summary["rows"] if r["roll_side"]]
+    return f"{len(named)} of {len(summary['rows'])} seeds carry a direction"
+
+
+@check("a render runs illustrations.py on the policy and serves the video it writes")
+def _render_job():
+    """The flags of a render job, and that a video only ever comes out of its own run directory.
+
+    The command is checked rather than run: a render is a MuJoCo process of its own, and what can
+    go quietly wrong is the flags -- a missing --roll_over_starting_position renders a prone
+    policy as supine, where it simply lies there.
+    """
+    task = {"model": "/m/models/roll_over/26-01-01/prone/26-01-01_prone_x_run_0/model_5.zip",
+            "starting_position": "prone", "filename": "model_5_prone", "render_frames": False}
+    argv = evals.render_argv(task)
+    assert argv[1].endswith("mimoEnv/illustrations.py"), argv
+    assert "--test" in argv and "--render_video" in argv, argv
+    assert f"--load_model={task['model']}" in argv, argv
+    assert "--roll_over_starting_position=prone" in argv, \
+        "the posture is not passed, so a prone policy would be rendered supine"
+    assert "--render_video_filename=model_5_prone" in argv, \
+        "without a name every render overwrites episode_0.mp4"
+    assert "--render_frames" not in argv, argv
+    assert "--render_frames" in evals.render_argv(dict(task, render_frames=True))
+    assert evals.render_argv(task)[0] == SETTINGS.python, "a render must not run 'python'"
+    # Playback rate: left out entirely unless asked for, so a render from here matches every
+    # video written before --render_fps existed.
+    assert not any(a.startswith("--render_fps") for a in argv), argv
+    assert "--render_fps=100" in evals.render_argv(dict(task, fps=100.0)), \
+        "the chosen frame rate is not passed on"
+
+    from fastapi.testclient import TestClient
+    from . import app as appmod
+    client = TestClient(appmod.app)
+
+    with_video = None
+    for row in db.query("SELECT run_id, path FROM runs LIMIT 4000"):
+        found = evals.videos_of(row["path"])
+        if found:
+            with_video = (row["run_id"], found)
+            break
+    if with_video is None:
+        return "flags verified; no rendered video on disk to serve"
+    run_id, videos = with_video
+    served = client.get(f"/api/video/{run_id}", params={"name": videos[0]["name"]})
+    assert served.status_code == 200, served.status_code
+    assert served.headers["content-type"] == "video/mp4", served.headers["content-type"]
+    # 20.10.2026 Re-rendering a checkpoint keeps the file name, so the page has to version the
+    # URL and the response has to refuse to be reused -- otherwise the browser replays the
+    # previous render and the run page shows a video that is no longer on disk.
+    assert "no-cache" in served.headers.get("cache-control", ""), \
+        "the video response may be reused, so a re-render stays invisible"
+    page = client.get(f"/run/{run_id}")
+    assert page.status_code == 200, page.status_code
+    assert f"v={int(videos[0]['mtime'])}" in page.text, \
+        "the video URL carries no mtime, so a re-render is the same URL to the browser"
+
+    for escape in ("../../../etc/passwd", "../model_5.zip", "/etc/hostname"):
+        refused = client.get(f"/api/video/{run_id}", params={"name": escape})
+        assert refused.status_code == 404, f"{escape} was served ({refused.status_code})"
+
+    # What cv2 writes is MPEG-4 Part 2, which no browser plays; the cache has to hand out H.264.
+    source = Path(db.one("SELECT path FROM runs WHERE run_id=?", (run_id,))["path"]) \
+        / videos[0]["name"]
+    converted = evals.playable(source)
+    if shutil.which("ffmpeg"):
+        assert converted != source, "the video was served as written, which the browser cannot play"
+        codec = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name",
+                                "-of", "csv=p=0", str(converted)],
+                               capture_output=True, text=True).stdout.strip()
+        assert codec.startswith("h264"), f"the cached copy is {codec!r}, not h264"
+        assert evals.playable(source) == converted, "the transcode was not cached"
+
+    # The form's own wiring, up to the queue: a render is a MuJoCo process, so the check stops
+    # where that would start. A bad checkpoint is rejected before anything is queued.
+    before = db.one("SELECT COUNT(*) AS n FROM jobs WHERE kind='render'")["n"]
+    rejected = client.post("/api/evals/render", data={"run_id": run_id,
+                                                      "checkpoint": "model_does_not_exist.zip",
+                                                      "starting_position": "supine",
+                                                      "render_frames": 0})
+    assert rejected.status_code == 400, rejected.status_code
+    unknown = client.post("/api/evals/render", data={"run_id": "nope", "checkpoint": "model_1.zip"})
+    assert unknown.status_code == 400, unknown.status_code
+    # A real checkpoint with an absurd frame rate: the rate has to be refused on its own, and
+    # the job count below is what proves nothing was queued while it was.
+    checkpoint = sorted(Path(db.one("SELECT path FROM runs WHERE run_id=?",
+                                    (run_id,))["path"]).glob("model_*.zip"))
+    if checkpoint:
+        absurd = client.post("/api/evals/render",
+                             data={"run_id": run_id, "checkpoint": checkpoint[0].name,
+                                   "starting_position": "supine", "fps": 100000})
+        assert absurd.status_code == 400, f"an absurd frame rate was queued ({absurd.status_code})"
+    after = db.one("SELECT COUNT(*) AS n FROM jobs WHERE kind='render'")["n"]
+    assert after == before, "a refused render still created a job"
+    return f"{len(videos)} video(s) under one run, served as h264, and nothing outside it"
 
 
 def main():

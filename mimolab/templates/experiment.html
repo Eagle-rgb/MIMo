@@ -293,6 +293,15 @@
     <h2>Result</h2>
     <p class="sub">A run counts as successful above {{ (summary.success_threshold * 100)|round|int }}&nbsp;% rolls
       &mdash; the thesis convention. Roll rate is &rho;<sub>max</sub> &ge; 0.95 per episode.</p>
+    {% if group_eval %}
+    <div class="row" style="margin-bottom:.6rem">
+      <a class="btn sm" href="/api/evals/{{ group_eval.job_id|urlencode }}/json"
+         target="_blank" rel="noopener">Open raw JSON</a>
+      <a class="btn sm" href="/api/evals/{{ group_eval.job_id|urlencode }}/json?download=1"
+         download>Download</a>
+      <span class="mono" style="font-size:.7rem;color:var(--ink-faint)">{{ group_eval.run_path }}</span>
+    </div>
+    {% endif %}
     <div class="statrow">
       <div class="stat"><b>{{ summary.successful }} / {{ summary.runs }}</b><span>successful seeds</span></div>
       <div class="stat"><b>{{ (summary.roll_rate_mean * 100)|round|int }}%</b><span>mean roll rate</span></div>
@@ -324,7 +333,7 @@
     <table class="runs">
       <thead><tr>
         <th style="width:3px"></th><th>Seed</th><th>Steps</th><th>best <span class="caseless">&rho;</span></th>
-        <th>Roll rate</th><th>Ckpt</th><th>State</th><th></th>
+        <th>Roll rate</th><th>Side</th><th>Ckpt</th><th>State</th><th></th>
       </tr></thead>
       <tbody>
       {% for r in exp.runs %}
@@ -335,6 +344,19 @@
           <td class="num runmeta">{{ human_steps(r.last_step) }}</td>
           <td>{{ rho_meter(r.best_rho) }}</td>
           <td class="num">{% if ev %}<b>{{ (ev.rolled * 100)|round|int }}%</b>{% else %}<span class="runmeta">--</span>{% endif %}</td>
+          {# The direction this policy committed to. Muted below the success line: a seed that
+             rolls three times out of forty has a direction, but it is not a laterality result. #}
+          <td class="side">
+            {% if not ev %}<span class="runmeta">--</span>
+            {% elif not ev.roll_side %}<span class="runmeta"
+                 title="No direction recorded. eval_rollover.py writes it since 08.09.2026 -- re-evaluate to fill this in, unless the seed simply never rolled.">&mdash;</span>
+            {% else %}
+              <span class="chip side-{{ ev.roll_side }}{{ ' faint' if ev.rolled <= summary.success_threshold else '' }}"
+                    title="{{ ev.roll_left }} left / {{ ev.roll_right }} right of {{ ev.episodes or '?' }} episodes">
+                {% if ev.roll_side == 'left' %}&larr; left{% elif ev.roll_side == 'right' %}right &rarr;{% else %}mixed{% endif %}
+              </span>
+            {% endif %}
+          </td>
           <td class="num runmeta">{{ r.n_checkpoints }}</td>
           <td><span class="chip {{ r.state }}">{{ r.state }}</span></td>
           <td><a class="btn sm" href="/api/config/{{ r.run_id }}" target="_blank" rel="noopener">data.yml</a></td>

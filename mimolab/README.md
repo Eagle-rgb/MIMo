@@ -104,6 +104,11 @@ serves the same bytes renamed to `<experiment>_<date>.json`, since `group-260908
 says nothing about what is in it. Single-run evaluations are *not* kept as files -- they go to a
 temporary path and survive only as a row in `evals`.
 
+`/api/evals/<job id>/json` serves the payload **inline**, so the Result panel's *Open raw JSON*
+opens it in the browser's own viewer; `?download=1` is the same bytes as an attachment under the
+readable name, which is what the download links use. Reading what an evaluation actually wrote
+should not have to go through the downloads folder.
+
 **A new evaluation strictly replaces the old one.** Until 11.09.2026 every job wrote its own
 `<job id>.json` and kept the history -- which meant seven experiments with two payloads each. Three
 pairs carried identical numbers with laterality in both, so a notebook globbing the directory
@@ -131,6 +136,45 @@ only began recording the direction on **08.09.2026**, so every evaluation stored
 the `--group` summary (`successful by side`) and in its JSON, so the terminal and the page cannot
 disagree.
 
+**Each seed's own direction is in the Seeds table**, in a `Side` column beside its roll rate: the
+tile is a count, and a laterality figure is built per policy. Below the success line the chip is
+muted -- the direction is real, but three rolls out of forty are not a laterality result -- and a
+seed with no direction at all reads as a dash, for the same reason the tile does. The rule is
+`queries.row_side`, checked against `eval_rollover._committed_side` so the table and the terminal
+cannot drift. The key is `roll_side`, not `side`: that is an `evals` column already, holding the
+side-lying *rate* over episodes.
+
+**A policy can be rendered from its run page.** The Render panel runs
+`illustrations.py --test --render_video --load_model=<checkpoint>
+--roll_over_starting_position=<posture>` on the same serial queue as the evaluations, with the
+same log and the same job list -- a render is another MuJoCo process, and two of those do not fit
+in 16 GB. The posture defaults to the run's own (rendering a prone policy as supine yields a MIMo
+who lies there), and the file is named `<checkpoint>_<posture>.mp4` rather than `episode_0.mp4`,
+so a second render replaces only its own. It lands in the run directory, where a render started
+from the console puts it too, and every `.mp4` already sitting there is listed and playable.
+Because the name is stable across re-renders, the page versions the video URL with the file's
+mtime -- otherwise the browser replays the render it already holds under that URL, and a fix to
+the renderer looks like it did nothing.
+
+**The camera is static and the playback rate is a choice.** The video used to come from the
+environment's own renderer, i.e. gymnasium's default free camera: it stands at `model.stat.extent`
+and so showed 0.61 m of scene for a MIMo spanning 0.64 m, cutting off his head and his feet in
+every frame. `render.utils.create_video_camera` keeps that viewpoint, stands back 2.0x the extent
+and aims itself once, at MIMo as he lies at reset -- it does not follow him, so the floor stays
+put and the video shows the ground he covers. The distance is what pays for that: measured over
+three evaluation episodes each of two policies, no part of him gets further than 0.51 m from where
+he started before the roll is done. **Playback** is `--render_fps`, 60 by default because that is
+what every earlier video used; one env step is one frame at any rate and a step is 10 ms, so
+100 fps is real time and anything below it is slow motion.
+
+**The videos are transcoded to H.264 before they are served.** `render/utils.py` writes through
+`cv2.VideoWriter` with the `mp4v` fourcc, i.e. MPEG-4 Part 2, which no browser decodes in a
+`<video>` element -- Firefox reports "No MP4 audio () or video () tracks" on a perfectly good
+file. `evals.playable` converts with ffmpeg into `.mimolab/videos/`, keyed on (path, mtime, size)
+like the index, so the copy is a cache and deleting it costs one transcode. Doing it here rather
+than changing the writer leaves `illustrations.py` alone and makes the videos already on disk
+playable. Without ffmpeg the original is served: it still downloads, it just may not play.
+
 **The CEE is the same job with `--embodiment_ages`, and it is bars, not a grid.** The two
 cross-embodiment sweeps the cluster scripts distinguish are both offered on the experiment page:
 the **CEE** ages MIMo as a whole (act = body, four cells, `rbi_crossembodiment_statistics.sh`) and
@@ -156,7 +200,14 @@ average a run against bodies it never trained on, so the DB keeps exactly what a
 run would have produced. And the figure is drawn by `results/plot_dcee_grid.py` in a subprocess,
 for the same reason the bar chart is -- one implementation of the thesis figure, not two -- with
 the paper rcParams passed along as `--rcparams` so the Settings dialog reaches a figure rendered in
-another process.
+another process. **The rcParams go over as JSON, and not every rcParam is a JSON value** --
+`plots.rc_json()` is the encoder. When `icdlplot.py` gained an `axes.prop_cycle` (22.10.2026) that
+call raised `Object of type Cycler is not JSON serializable` before the subprocess was even
+started, and the page reported a grid that would not draw. A cycler now travels as the string
+matplotlib's own `matplotlibrc` syntax uses, which `rcParams.update()` parses straight back into
+one; a tuple (`grid.linestyle`) arrives as a list, which matplotlib accepts; anything else that
+will not serialise is dropped rather than guessed at, because the script imports `icdlplot.py`
+itself and a dropped key falls back to the house style rather than to matplotlib's default.
 
 **Restyling a grid is a re-render, never a re-evaluation.** The payload is the output; every
 control under "Figure style" -- panel title, figure title, width, height, colour-bar width, success
@@ -207,17 +258,37 @@ the others swap the renderer under a running server. `pdf.fonttype`/`ps.fonttype
 last and cannot be overridden — Type 3 fonts are rejected outright by several thesis templates.
 
 **Thesis figures are rendered at their final size, with the legend you choose.** The Analysis page
-has a `thesis` style that follows `results/training_plot_no_sig.py` and the reference figure
-`example_plot.png`: `results/icdlplot.py`'s rcParams (serif, CM mathtext, 10 pt, a framed axes at
-`axes.linewidth` 1.0), a mean ± std band clipped to [0, 1],
-a dotted grid, a frameless legend inside the axes, and serif axis names taken from a lookup rather
-than the raw tag.
+has a `thesis` style that follows `results/training_plot_no_sig.py`: `results/icdlplot.py`'s
+rcParams (serif, CM mathtext, 10 pt), a mean ± std band clipped to [0, 1], a frameless legend
+inside the axes, and serif axis names taken from a lookup rather than the raw tag.
 
-The palette is matplotlib's `tab` cycle, reordered **orange, grey, green, blue** and then the rest
-of the cycle -- named colours, so a curve here and a `results/` script asking for `tab:orange` are
-the same ink. Lines carry no separate pale variant any more: the band is the line's own colour at
-low alpha, which the earlier pastel palette needed a darkened twin for. `static/app.js` keeps a hex
-copy for the swatches beside the label inputs, and a selfcheck compares the two.
+**There is one style, and it is `results/icdlplot.py`'s (22.10.2026).** Top and right spines
+dropped, the rest and the x ticks in its pale grey, no y tick marks, a dashed horizontal grid the
+values are read off, axis labels in its muted grey and the title in its ink. Every one of those is
+an rcParam, so following the house style means *touching none of them* -- which is the fix: the
+chart used to frame its axes on all four sides in ink and draw its own dotted grey grid, after the
+old reference figure `example_plot.png`.
+
+**That style is now used for every chart the app draws, not only for exports.** There was a screen
+style beside it -- sans type, a data-viz palette, a framed axes, both-axis grid, the tag as a bold
+title -- and the Analysis page had a Screen/Thesis selector to switch between them. So the figure
+on the page was never the figure the export wrote, which is the one thing a preview has to be. The
+selector is gone, `render_as()` has no `style` argument any more, and the PNG in the browser is
+the PDF, rasterised at `PREVIEW_DPI` (200), on white, uncropped, at the same page size. The app's
+dark theme therefore stops at the edge of the graphic, as it does in a document viewer; `theme`
+is still accepted everywhere and ignored. The caption that explained how to read a metric
+(`success_rate` is not a roll rate) was screen furniture inside the figure and is page text now --
+`plots.TAG_NOTES`, rendered under the chart on the run page and from a JSON blob on the Analysis
+page.
+
+The palette is `results/icdlplot.py`'s `CYCLE`, read out of the file like the rcParams are (and
+cached on the same mtime), with the rest of matplotlib's `tab` cycle behind it for a selection
+wider than the house palette. It was the `tab` cycle reordered orange / grey / green / blue, which
+is the same drift in colour that the chrome had in line work. Lines carry no separate pale variant:
+the band is the line's own colour at low alpha, which the earlier pastel palette needed a darkened
+twin for. `static/app.js` keeps a hex copy for the swatches beside the label inputs, and a
+selfcheck compares the two -- so an edit in `icdlplot.py` surfaces as a failed check here rather
+than as two palettes in one document.
 
 **The legend goes where the control says, in every style, and can carry a title.** `legend_loc` was
 read on the thesis path alone, so picking "upper left" for a screen chart or a plain PDF export
@@ -239,10 +310,10 @@ fits and above which a PDF page stops being a figure.
 control, the row order goes to the renderer as a list of series keys, and colour follows position
 -- so moving a row to the top makes that series orange. Anything the list does not name keeps its
 place behind the ones it does, which is what makes the sort stable while a selection is being
-widened. Clicking a swatch pins a colour instead: the ten `tab` colours plus `results/icdlplot.py`'s
-age ramp (`age 1` #808080, `age 3` #aa805a, `age 6` #d57f34), where **age 9 is a note on
-`tab:orange` rather than an eleventh swatch** -- that is what icdlplot maps it to, and two entries
-would mean one age with two inks. A pinned colour is marked with a ring, since "orange" otherwise
+widened. Clicking a swatch pins a colour instead: the thesis palette plus `results/icdlplot.py`'s
+age ramp (`age 3` #9e795e, `age 6` #ce7c36, `age 9` #ff7f0e), where **age 1 is a note on the house
+slate rather than a swatch of its own** -- icdlplot starts its ramp at `SLATE`, and two entries
+would mean one ink with two swatches. A pinned colour is marked with a ring, since "orange" otherwise
 reads the same whether it was chosen or merely fell out of the row order. The value is validated
 against that list server-side, so a hand-edited URL cannot push an arbitrary string at matplotlib.
 
@@ -278,17 +349,16 @@ one panel out per posture and multiplies the width by their count.
 **Charts export as vector PDF, re-laid-out rather than re-encoded.** Every chart has an Export PDF
 control; the link is the chart's own URL with `.png` swapped for `.pdf`, so the figure you export
 is the figure you are looking at. The PDF is not the screen figure in another container: it is
-rendered again in the paper style from `results/icdlplot.py` (serif, 10 pt, `pdf.fonttype 42`
+the same figure in the same style from `results/icdlplot.py` (serif, 10 pt, `pdf.fonttype 42`
 so no Type 3 fonts reach a thesis template), always light, at a real column width -- 2.8 in single
 or 5.6 in double. That needs `layout="constrained"` and *no* `bbox_inches="tight"`: tight cropping
 resizes the page to whatever the content needs, which turned a 3.5 in request into 7.65 in. That is
 also the one rcParam of `icdlplot.py` deliberately not adopted -- `savefig.bbox` is `"tight"` there
 -- and the effective style pins `savefig.bbox` to `None` so an edit to that file cannot
 reintroduce it. Note that `savefig(bbox_inches=None)` means *use the rcParam*, not "no cropping",
-so refusing the key alone would not have been enough. In paper
-mode the on-screen caption and the right-hand direct labels are dropped, and the legend moves to
-`loc="outside lower center"` so constrained layout reserves room instead of letting it land on the
-x-axis label.
+so refusing the key alone would not have been enough. The legend sits
+inside the axes and is marked `set_in_layout(False)`, so constrained layout gives the data the
+full width instead of shrinking the axes around a long legend.
 
 **TensorBoard is spawned, not proxied**, with `--logdir_spec` so each run gets a legible legend
 name instead of one invented from a shared parent path.

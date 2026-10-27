@@ -33,7 +33,9 @@ from mimoActuation.actuation import SpringDamperModel
 from mimoActuation.muscle import MuscleModel
 from mimoEnv.envs.mimo_env import SCENE_DIRECTORY
 
-from render.utils import evaluation_img, evaluation_video, create_renderer, create_top_down_camera, render_top_down
+from render.utils import (evaluation_img, evaluation_video, create_renderer,
+                          create_top_down_camera, render_top_down, DEFAULT_RENDER_FPS,
+                          create_video_camera, create_video_renderer, render_video_frame)
 
 from mimoEnv.envs.roll_over_wrapper import MIMoRollOverWrapper
 from stable_baselines3.common.vec_env import DummyVecEnv
@@ -83,7 +85,7 @@ def weights_fingerprint(policy):
 
 def test(wrapped_env, save_dir, model=None, render_video=False, render_frames=False,
          render_actuations=False, roll_over_starting_position='prone', log_obs=None,
-         render_video_filename="episode_0", seed=None):
+         render_video_filename="episode_0", render_fps=DEFAULT_RENDER_FPS, seed=None):
     """ Tests the model for one episode.
 
     Args:
@@ -100,6 +102,9 @@ def test(wrapped_env, save_dir, model=None, render_video=False, render_frames=Fa
             derived rotation measures. ``None`` (the default) means "follow 'render_video'", so a
             rendered video always comes with the numbers behind it -- reading a posture off a video
             is guesswork otherwise.
+        render_fps (float): Frames per second written into the video. One env step is 10 ms, so
+            100 is real time and the default 60 plays the roll at 0.6x. Does not resample: every
+            step is one frame either way, only the playback rate changes.
         seed (int | None): Seed of the start states ('--init_seed'). ``None`` is unseeded.
     """ 
     obs, _ = wrapped_env.reset(seed=seed)
@@ -187,13 +192,24 @@ def test(wrapped_env, save_dir, model=None, render_video=False, render_frames=Fa
     renderer = create_renderer(wrapped_env.unwrapped.model)
     cam = create_top_down_camera(roll_over_starting_position)
 
+    # 20.10.2026 The video has its own renderer and camera. It used to be
+    # 'wrapped_env.unwrapped.mujoco_renderer.render(...)', i.e. gymnasium's default free camera,
+    # which frames the scene too tightly for MIMo -- head and feet were cut off in every frame.
+    # The camera is built here, after the reset, because it aims itself at MIMo once and then
+    # stays where it is for the whole episode. See 'create_video_camera'.
+    video_renderer = None
+    video_cam = None
+    if render_video and not render_actuations:
+        video_renderer = create_video_renderer(wrapped_env.unwrapped.model, size=480)
+        video_cam = create_video_camera(wrapped_env.unwrapped.model, wrapped_env.unwrapped.data)
+
     def get_frame():
         if render_actuations:
             return evaluation_img(wrapped_env, up='actuations')
         else:
-            # 08.08.2026 '.unwrapped': gym.make returns a TimeLimit wrapper, so
-            # mujoco_renderer is not reachable on the top-level object.
-            return wrapped_env.unwrapped.mujoco_renderer.render(render_mode="rgb_array")
+            # 08.08.2026 '.unwrapped': gym.make returns a TimeLimit wrapper, so neither the
+            # model nor the data is reachable on the top-level object.
+            return render_video_frame(wrapped_env.unwrapped.data, video_renderer, video_cam)
         
     def save_image(name):
         save_name=os.path.join(save_dir, f'{name}.pdf')
@@ -259,10 +275,14 @@ def test(wrapped_env, save_dir, model=None, render_video=False, render_frames=Fa
                 print("Rendering video as '"+save_name+"'")
                 render_height = 720 if render_actuations else 480
                 render_width = 480
-                evaluation_video(images, save_name=save_name, resolution=((render_width, render_height)))
+                evaluation_video(images, save_name=save_name, frame_rate=render_fps,
+                                 resolution=((render_width, render_height)))
 
                 images = []
                 im_counter += 1
+
+    if video_renderer is not None:
+        video_renderer.close()
 
     wrapped_env.reset()
 
@@ -483,6 +503,11 @@ def main():
     parser.add_argument('--render_video_filename', type=str, default="episode_0",
                         help="The filename (without .mp4) used to save the rendered video if " \
                         "'--render_video' is set.")
+    parser.add_argument('--render_fps', type=float, default=DEFAULT_RENDER_FPS,
+                        help="Frames per second of the rendered video. One env step is 10 ms, so "
+                        f"100 is real time and the default {DEFAULT_RENDER_FPS:g} plays the roll "
+                        "at 0.6x. Every step is written as one frame whatever the value; this "
+                        "only sets the playback rate.")
     parser.add_argument('--legacy_muscle_action_space', action='store_true',
                         help="Command the muscles on the original [0, 1] instead of the default "
                              "[-1, 1]. Only for reproducing runs from before 05.09.2026: on "
@@ -859,6 +884,17 @@ An example is '251206_prone_linear_1e6_test'
                              "independent streams, so changing one CV leaves the other's "
                              "realisation unchanged. Give each run of a sweep its own (e.g. the "
                              "run index) unless every seed is meant to share one growth pattern.")
+    # 20.10.2026 The ladder's range, in days of age (30 days per month). Lampl (1993) reports his
+    # infants by day, so this is what lets a run grow over exactly one infant's measured window,
+    # e.g. Case 1 with --mgc_start_day=90 --mgc_end_day=218 --mgc_stages=14 (13 saltations).
+    parser.add_argument('--mgc_start_day', type=float, default=None,
+                        help="First age of the --mgc ladder in days of age (30 days = 1 month). "
+                             "Default (unset): day 30, i.e. 1 month. Needs --mgc_stages.")
+    parser.add_argument('--mgc_end_day', type=float, default=None,
+                        help="Last age of the --mgc ladder in days of age (30 days = 1 month). "
+                             "Default (unset): day 270, i.e. 9 months. Needs --mgc_stages. Set "
+                             "--morph_age/--physio_age to the same age (days / 30), or evaluation "
+                             "scores a body the curriculum never ended on.")
     parser.add_argument('--obs_noise', type=float,
                         default=0.0,
                         help="Introduces observation noise. Adds a normal distribution with stddev " \
@@ -1339,6 +1375,10 @@ An example is '251206_prone_linear_1e6_test'
         'mgc_interval_cv': args.mgc_interval_cv,
         'mgc_jump_cv': args.mgc_jump_cv,
         'mgc_seed': args.mgc_seed,
+        # 20.10.2026 The ladder's range in days. Stored runs carry neither and fall back to
+        # None, i.e. 1 -> 9 months, which is what they used.
+        'mgc_start_day': args.mgc_start_day,
+        'mgc_end_day': args.mgc_end_day,
         'headfree': True,  # this is just a reminder for me that all models going forward can freely move their head.
         'obs_noise': args.obs_noise,
         'proprio_params': proprio_params,
@@ -1475,6 +1515,7 @@ An example is '251206_prone_linear_1e6_test'
              roll_over_starting_position=roll_over_starting_position,
              log_obs=args.log_obs,
              render_video_filename=args.render_video_filename,
+             render_fps=args.render_fps,
              seed=args.init_seed)
 
     env.close()

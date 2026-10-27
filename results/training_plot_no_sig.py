@@ -14,9 +14,12 @@ TAGS_TO_LOAD = ["rollout/ep_rew_mean", "rollout/success_rate", "rollout/side_lyi
 N_POINTS = 500  # Resolution of the x axis
 
 # icdlplot.COLORS is a dict over the ages (1/3/6/9), no longer a list. Coloured by position
-# the four entries are exactly the age ramp grey -> tab:orange; anything beyond four curves
-# continues into the tab chain (same order as mimolab).
-PALETTE = list(icdlplot.COLORS.values()) + ["tab:green", "tab:blue", "tab:red", "tab:purple"]
+# the four entries are exactly the age ramp slate -> tab:orange; anything beyond four curves
+# continues into icdlplot's own series cycle (22.10.2026 -- it was a hand-typed tab chain, which
+# is a fifth palette on a page that already carries the house one). Age 1 is icdlplot's SLATE and
+# is already in the ramp, so the cycle contributes it only once.
+PALETTE = (list(icdlplot.COLORS.values())
+           + [c for c in icdlplot.CYCLE if c not in icdlplot.COLORS.values()])
 
 def ink(index, overrides=None):
     """ The colour of curve 'index': the one picked explicitly, else its position in the palette. """
@@ -118,7 +121,9 @@ def plot_data(data, labels: list[str], max_x: int, save_file: str, append_num_ru
         plt.legend()
     plt.xlabel('Steps')
     plt.ylabel(ylabel)
-    plt.grid(True, linestyle='--', alpha=0.5)
+    # 22.10.2026 No plt.grid() here: it drew a grid on both axes, over the dashed horizontal one
+    # icdlplot.py turns on for every figure, so the learning curves carried a different grid than
+    # the DCEE grid and the success bars they sit beside in the thesis.
     plt.tight_layout()
     plt.savefig(f'{save_file}.pdf',
                 dpi=300,

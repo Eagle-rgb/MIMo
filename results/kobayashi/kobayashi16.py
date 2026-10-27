@@ -1,21 +1,26 @@
 """
-Docstring for results.kobayashi16
+Kobayashi, Watanabe & Taga (2016) limb-coordination analysis of MIMo's supine-to-prone rolls.
 
-Plot velocities of joints used for measurement in Kobayashi 2016 during one episode.
+Reads the episodes written by 'kobayashi16_collect_episodes.py' (lateral displacement of TR and
+the four wrists/ankles in mm, sampled every 10 ms) and, per episode:
+
+1. crops at side lying, relabels the limbs ipsilateral/contralateral and mirrors the episode so
+   the roll is in +y,
+2. low-passes every marker at 6 Hz (4th-order Butterworth, zero phase), as in the paper,
+3. fits a sigmoid to each min-max normalised displacement (fractional logit, 'glmfit_logit');
+   T is the time of the sigmoid's midpoint and V its maximal slope,
+4. classifies IA/IL as stationary or moving by their net displacement per time in a window
+   around T_TR (support pattern, Fig. 5) and the timing of every moving limb against T_TR
+   (movement pattern, Table 1, plus the CL-leading variants B*, D*, E*, F*).
+
+The paper's thresholds (100 mm/s in a +-250 ms window, Th = 250 ms) are for infants. MIMo rolls
+faster, so --range and --thresh scale them; see their help text.
 """
-from results.collect_observation_util import collect_kobayashi_displacements_all, find_runs
-import os
 import argparse
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score
-from results.signal_utils import resample_df_to_60hz, smooth_x_butterworth
-from scipy.interpolate import interp1d
-from collections import Counter
-from mimoEnv.eval_rollover import (build_env, load_run_config, ROLL_THRESHOLD,
-                                   DEFAULT_EPISODE_STEPS)
+from results.signal_utils import smooth_x_butterworth, glmfit_logit
 
 SUPPORT_PATTERNS = [
     'Two Stationary',
@@ -30,9 +35,14 @@ MOVEMENT_PATTERNS = [
     'A', 'B', 'C', 'D', 'E', 'F', 'R'
 ]
 
-PATTERN_COLORS = [
-    "tab:blue", "tab:orange", "tab:yellow", "tab:red", "tab:blue", "tab:brown", "tab:purple"
+# Kobayashi's patterns plus their variants with CL leading; see 'classify_movement_extended'.
+MOVEMENT_PATTERNS_EXTENDED = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'B*', 'D*', 'E*', 'F*', 'R'
 ]
+
+# Episodes with this many samples or fewer before side lying are skipped. filtfilt with a
+# 4th-order filter needs more than 3 * 5 = 15 samples to pad; at 10 ms this is 0.26 s.
+MIN_SAMPLES = 26
 
 def is_roll_to_left(data):
     """ Returns 'True' if the data shows a roll to the left side. Else,
@@ -91,12 +101,14 @@ def reorient_rollover(data):
     data.iloc[:, :] *= -1
 
 def fit_normalized_to_sigmoid(data):
-    """ Normalizes 'data' and fits normalized data to a sigmoid curve
-    using logistic regression. Returns the fitted curve evaluated at the same
-    time steps as 'data'. For this, make sure 'data' is supplied as-is from the
-    pandas dataframe, i.e. including time steps. Returns it as pd series.
-    Also returns tuple (beta_0, beta_1) of the resulting beta distribution
-    parameters.
+    """ Min-max normalises the series 'data' (index: time in ms) to [0, 1] and fits
+    sigmoid(beta_0 + beta_1 * t) to it with 'glmfit_logit'.
+
+    Returns three things:
+    * the fitted sigmoid at the same time steps, scaled back to the units of 'data'
+      (pd.Series, so it can be compared with 'data' for R^2),
+    * (beta_0, beta_1) in units of the normalised data, beta_1 in 1/ms,
+    * (min_value, max_value) used for the normalisation.
     """
     # Get normalization statistics, i.e. max and min.
     max_value = data.max()
@@ -107,84 +119,53 @@ def fit_normalized_to_sigmoid(data):
     y = data.values
     x = data.index.values
 
-    # Fit to sigmoid using logit (gemini says that we can only use logistic
-    # regression for class labeled data, not for linear data)
-    # 1. Clip data so that the values lie in (0,1) - we do not want log(0)
-    # or log(inf).
-    vals_clipped = np.clip(y, 1e-5, 1-1e-5)
-    
-    # 2. Logit transformation.
-    vals_logit = np.log(vals_clipped  / (1-vals_clipped))
+    beta_0, beta_1 = glmfit_logit(x, y)
 
-    # 3. Linear Regression. sklearn wants a 2D-Array [[x1], [x2], ..]
-    model = LinearRegression()
-    x_reshaped = x.reshape(-1, 1)
-    model.fit(x_reshaped, vals_logit)
-
-    # 4. Get parameters.
-    beta_1 = model.coef_[0]
-    beta_0 = model.intercept_
-
-    # 5. Reconstruction
+    # Reconstruction
     sigmoid = lambda x: 1.0 / (1.0 + np.exp(-(beta_0 + beta_1 * x)))
     vals_fitted = sigmoid(x)
 
-    # 6. Unnormalize data
+    # Unnormalize data
     vals_fitted = (max_value - min_value) * vals_fitted + min_value
 
     data[:] = vals_fitted
     return data, (beta_0, beta_1), (min_value, max_value)
 
-def calculate_velocities(displacement_series):
-    """ Calculates the velocity by differentiation of the
-    given series. Returns a np.array of the same size
-    as 'displacement_series'.
-    Unit of speed is mm/sec
-    """
-    velocities = np.zeros(len(displacement_series))
-    velocities[0] = 0  # we always start with 0 velocity.
-    for i in range(1, len(displacement_series)):
-        y_1 = displacement_series.values[i-1]
-        y_2 = displacement_series.values[i]
-        x_1 = displacement_series.index[i-1]
-        x_2 = displacement_series.index[i]
-        timestep = x_2 - x_1
-        # timestep is in [ms], but we want mm/sec, so divide by 1000
-        timestep /= 1000.0
-        velocities[i] = (y_2 - y_1) / timestep
-
-    return velocities
-
 def calculate_velocities_df(df):
     df_velocities = df.copy()
     for key in df_velocities.keys():
         displacement_series = df_velocities[key]
-        velocities = calculate_velocities(displacement_series)
-        df_velocities[key] = velocities
+        df_velocities[key] = np.gradient(displacement_series.values, displacement_series.index.values / 1000.0)
+        # 16.10.2026 Replaced by 'np.gradient'.
+        # velocities = calculate_velocities(displacement_series)
+        # df_velocities[key] = velocities
 
     return df_velocities
 
-def normalize_velocities_to_torso(df: pd.DataFrame):
-    """ Manipulates 'df' in the following way: For each body part key
-    except for 'TR' it calculates the relative speed to the torso speed in
-    %. """
-    torso_velocity_series: pd.Series = df['TR']
-    for key in df.keys().difference(['TR']):
-        df[key] = df[key].div(torso_velocity_series, fill_value=0) * 100.0
-
 def calculate_average_velocity(velocities_df, a, b):
-    """ Calculates the average velocity for each limb (key) in 'velocities_df'
-    in the interval [a, b]. """
+    """ Calculates the average (signed) velocity for each limb (key) in 'velocities_df'
+    in the interval [a, b], i.e. the limb's net displacement over the window divided by its
+    length. 'classify_stationary_limbs_kobayashi' compares its magnitude to the threshold. """
     velocity_mean_df = []
+
+    # Mask all timesteps inside the interval [a, b].
+    t = velocities_df.index.values
+    m = (t >= a) & (t <= b)
 
     for key in velocities_df:
         velocities = velocities_df[key].values
-        steps = velocities_df[key].index.values
-        f_interp = interp1d(steps, velocities, kind='linear')
-        x = np.linspace(a, b, num=10)
-        y = f_interp(x)
+        mean = np.mean(velocities[m])
 
-        mean = np.trapezoid(y, x) / (b - a)
+        # 19.10.2026 Net displacement, not the mean speed np.mean(|v|) used from 16.10.2026.
+        # We read Kobayashi's "average speed of limb displacement" as the net displacement:
+        # under the mean speed, a limb that only jitters rapidly in place would count as
+        # moving, whereas 'not stationary' should mean a limb that travels a substantial
+        # distance. A limb that swings out and back within the window therefore counts as
+        # stationary. This choice matters: on out_sacher_26-08-20 the mean speed classified
+        # only 291 of 1797 episodes as 'Two Stationary', the net displacement 802.
+        # The original code (before 16.10.2026) computed the same quantity by interpolating
+        # the velocity at 10 points in [a, b] and integrating with np.trapezoid.
+
         velocity_mean_df.append({
             'key': key,
             'mean': mean
@@ -195,37 +176,31 @@ def calculate_average_velocity(velocities_df, a, b):
 def classify_stationary_limbs_kobayashi(velocity_mean_df: pd.DataFrame, thresh_mm_sec: float):
     return velocity_mean_df[abs(velocity_mean_df['mean']) <= thresh_mm_sec]
 
-def classify_stationary_limbs_siegel(normalized_to_torso_velocity_ipsilateral_df: pd.DataFrame):
-    """ Classifies ipsilateral limbs as in Siegel 2024 "How do babies roll? Identifying the
-    coordinated movements of infant rolling through video compared to laboratory techniques."
-    
-    A moving limb is a limb with a normalized velocity >= 125% of the torso velocity. It is not
-    fully clear what Siegel means with "velocity". Is it the mean velocity? In this function we
-    assume it is.
-    """
-    means = normalized_to_torso_velocity_ipsilateral_df.mean()
-    mask = means >= 125.0
-    return normalized_to_torso_velocity_ipsilateral_df.loc[:, mask]
-
-def calculate_max_sigmoid_velocity(beta_0, beta_1, timestep_ms):
-    """ Returns the (displacement) velocity of the sigmoid defined by
-    parameters 'beta_0' and 'beta_1' at its maximum.
-    Derivative of the sigmoid P(x)=.. is simply P'(x)=beta_1*P(x)*(1-P(x)).
-    Since we consider maximum displacement speed, P(x)=0.5."""
-    velocity_mm_msec = beta_1 * 0.5**2.0
-    return velocity_mm_msec * 1000.0
+def calculate_max_sigmoid_velocity(beta_1):
+    """ Returns the slope of the normalised sigmoid at its midpoint, i.e. V in Kobayashi's
+    Fig. 6. The derivative of P(t) = sigmoid(beta_0 + beta_1 t) is beta_1 * P * (1 - P),
+    which is largest at P = 0.5. beta_1 is in 1/ms, so V is in (displacement range)/s:
+    V = 5 means the marker crosses 5 times its own min-max range per second at its fastest.
+    Not mm/s -- that would need a multiplication by the range. """
+    return beta_1 * 0.5**2.0 * 1000.0
 
 def get_time_and_velocity_maximum_sigmoid_velocity(df_displacement, key):
-    """ Returns T_{key} and V_{key} and reconstruction. """
+    """ Returns T_{key} (ms, midpoint of the fitted sigmoid), V_{key} (1/s, see
+    'calculate_max_sigmoid_velocity') and the fitted curve in mm. """
     reconstructed_values, (beta_0, beta_1), _ = fit_normalized_to_sigmoid(df_displacement[key])
     T = -beta_0 / beta_1
-    V = calculate_max_sigmoid_velocity(beta_0, beta_1, timestep_ms=10.0)
+    V = calculate_max_sigmoid_velocity(beta_1)
     return T, V, reconstructed_values
 
 def get_timing_moving_limb(T_TR, T_Limb, Th):
-    """ Returns timing of limb (leading, synchronous, following) relative
-    to torso maximum displacement timestamp 'T_TR'. Returns it as a string.
-    Specify 'Th' as the same as the range to classify stationary limbs. """
+    """ Returns the timing of a moving limb relative to the torso as a string:
+    'leading' if T_Limb < T_TR - Th, 'following' if T_Limb > T_TR + Th, else 'synchronous'.
+    Kobayashi's following limb is the one that pushes off late (CL in patterns B, D, E).
+    Th is in ms; currently the same value as the stationary window (--range). """
+    # 19.10.2026 Reverted to Kobayashi's definition after a test with the labels swapped:
+    # "If the velocity of the moving limb reached a maximum before the TR maximum, dT had a
+    # negative value (i.e., the moving limb leads the TR)." The swapped version only turns
+    # MIMo's leading CL into a 'following' one, which is how the August report found B and D.
     Delta = T_Limb - T_TR
     if Delta < -Th:
         return 'leading'
@@ -234,26 +209,21 @@ def get_timing_moving_limb(T_TR, T_Limb, Th):
     else:
         return 'synchronous'
 
-def analysis_kobayashi(df_60hz_butter: pd.DataFrame, thresh=100.0, T_H=250.0):
-    """ Performs Kobayashi 2016 analysis. This function does:
-    1. Normalizes torso displacement to [0,1] and fits it to a sigmoid.
-    2. Verifies "good" fit by checking r2 score being at least 0.6. If not, this function
-        returns 'None'.
-    3. Calculates T_TR, T_CA and T_CL and their speeds V_TR, V_CA and V_CL for torso and
-        contralateral limbs as times of maximum displacement velocity of the fitted sigmoid.
-    4. Kobayashi uses a 250ms interval left / right of T_TR in which he classifies moving / stationary
-        limbs. MIMo is much faster in rolling than normal infants. In the plots in Kobayashi's study,
-        he has an example with ~1500ms supine -> lateral time. We take that as a reference. Instead of
-        using 250ms, we calculate a fraction proportional to MIMo's supine -> lateral time in this run.
-        We compute the mean velocity of ipsilateral limbs in that timeframe and compare to a threshold -
-        in Kobayashi this is 100mm/sec, but we use 400mm/sec. Ipsilateral limbs with less mean velocity
-        in the range are classified as stationary and else as moving.
-    
+def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0):
+    """ Kobayashi 2016 analysis of one filtered episode (index: time in ms, columns TR, IA, IL,
+    CA, CL in mm, roll in +y). The defaults are the paper's infant values; MIMo's come from the
+    command line. Returns a dict, or None if the torso fit is rejected.
+
+    1. Fits a sigmoid to TR and rejects the episode if R^2 < 0.6.
+    2. Fits CA and CL, which Kobayashi always treats as moving: T_CA, T_CL, V_CA, V_CL.
+    3. Classifies IA and IL as stationary if their net displacement in T_TR +- T_H, divided by
+       the window length, is at most 'thresh' mm/s, and fits the moving ones (T, V, direction from the sign of V).
+    4. Labels every moving limb leading/synchronous/following against T_TR with Th = T_H.
     """
     # Get the torso speeds, normalize them to [0, 1] and fit to a sigmoid using log. regression.
-    torso = df_60hz_butter['TR']
+    torso = df_filtered['TR']
 
-    T_TR, V_TR, torso_sigmoid = get_time_and_velocity_maximum_sigmoid_velocity(df_60hz_butter, 'TR')
+    T_TR, V_TR, torso_sigmoid = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'TR')
 
     # Verify that R-squared value is > 0.6
     r2 = r2_score(torso, torso_sigmoid)
@@ -262,29 +232,19 @@ def analysis_kobayashi(df_60hz_butter: pd.DataFrame, thresh=100.0, T_H=250.0):
         return None
     
     # Calculate T_CA and T_CL.
-    T_CA, V_CA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_60hz_butter, 'CA')
-    T_CL, V_CL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_60hz_butter, 'CL')
+    T_CA, V_CA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CA')
+    T_CL, V_CL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CL')
 
     # Pattern Classification.
     # Copy so we can use it later to fit nonstationary ipsilateral limb displacement to sigmoid.
-    df_velocities = calculate_velocities_df(df_60hz_butter)
-    #normalize_velocities_to_torso(df_episode)
-
-    #df_episode.plot()
-    #plt.ylim(-2000, 2000)
-    #plt.ylabel('% of Torso')
-    #plt.show()
-    #raise ValueError
+    df_velocities = calculate_velocities_df(df_filtered)
 
     # DataFrame containing only the ipsilateral limbs.
     df_ipsilateral = df_velocities[['IA', 'IL']]
 
-    #df_episode.plot()
-    #plt.show()
-
     T_TR_Left = T_TR - T_H
     T_TR_Right = T_TR + T_H
-    duration_mimo = df_60hz_butter.index.max() # ms
+    duration_mimo = df_filtered.index.max() # ms
     if T_TR_Left < 0: T_TR_Left = 0
     if T_TR_Right > duration_mimo: T_TR_Right = duration_mimo
     df_mean = calculate_average_velocity(df_ipsilateral, T_TR_Left, T_TR_Right)
@@ -301,10 +261,10 @@ def analysis_kobayashi(df_60hz_butter: pd.DataFrame, thresh=100.0, T_H=250.0):
     direction_il = 'stationary'
     direction_ia = 'stationary'
     if not stationary_ia:
-        T_IA, V_IA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_60hz_butter, 'IA')
+        T_IA, V_IA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IA')
         direction_ia = 'forward' if V_IA > 0 else 'backward'
     if not stationary_il:
-        T_IL, V_IL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_60hz_butter, 'IL')
+        T_IL, V_IL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IL')
         direction_il = 'forward' if V_IL > 0 else 'backward'
 
     # Calculate timing of moving limbs (leading, synchronous, following)
@@ -359,7 +319,7 @@ def classify_support(df):
 def classify_movement(df):
     ia_s, il_s = df['Stationary_IA'], df['Stationary_IL']
     t_ia, t_il, t_ca, t_cl = df['Timing_IA'], df['Timing_IL'], df['Timing_CA'], df['Timing_CL']
-    # Logik wie oben besprochen...
+    # Kobayashi 2016, Table 1. Anything else is R (residual).
     if ia_s and il_s and t_ca == 'synchronous' and t_cl == 'synchronous': return MOVEMENT_PATTERNS[0]
     if ia_s and il_s and t_ca == 'synchronous' and t_cl == 'following': return MOVEMENT_PATTERNS[1]
     if ia_s and not il_s and t_il == 'synchronous' and t_ca == 'synchronous' and t_cl == 'synchronous': return MOVEMENT_PATTERNS[2]
@@ -372,39 +332,71 @@ def classify_movement(df):
             return MOVEMENT_PATTERNS[5]
     return MOVEMENT_PATTERNS[6]
 
+def classify_movement_extended(df):
+    """ Kobayashi's Table 1 plus the starred patterns B*, D*, E* and F*, which take apart what
+    'classify_movement' lumps into R. X* has exactly the stationary limbs and the IA/IL/CA timing
+    of pattern X, but CL *leads* the trunk instead of following it (B, D, E) or moving with it
+    (F). A, whose only difference from B is CL synchronous instead of following, has no star of
+    its own: with CL leading both A and B become B*, and C and D become D*.
+
+    19.10.2026 Added because MIMo's CL leads in most episodes (median dT_CL -60 ms on
+    out_sacher_26-08-20), while Kobayashi's infants' CL follows (median +0.28 s). Under Table 1
+    alone those episodes all end up in R, which hides that MIMo uses the infants' support
+    structure and differs only in when the contralateral leg comes in. """
+    pattern = classify_movement(df)
+    if pattern != 'R' or df['Timing_CL'] != 'leading':
+        return pattern
+    as_if = dict(df)
+    for cl_timing in ('following', 'synchronous'):
+        as_if['Timing_CL'] = cl_timing
+        pattern = classify_movement(as_if)
+        if pattern in ('B', 'D', 'E', 'F'):
+            return pattern + '*'
+    return 'R'
+
+def timing_tuple(df):
+    """ The full combination behind a pattern, e.g. 'IA:stat IL:syn CA:syn CL:lead', so that what
+    stays in R can be listed instead of only counted. """
+    short = {'stationary': 'stat', 'leading': 'lead', 'synchronous': 'syn', 'following': 'fol'}
+    return ' '.join(f"{limb}:{short[df[f'Timing_{limb}']]}" for limb in ('IA', 'IL', 'CA', 'CL'))
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--load_data', required=True, type=str,
                         help="Load the specified .csv file and perform Kobayashi classification on it.")
+    # 16.10.2026 Both defaults are Kobayashi's (100 mm/s within T_TR +- 250 ms) with time
+    # compressed by a factor of 3: the window shrinks to 250/3 = 83 ms and the speed threshold
+    # grows to 3 * 100 = 300 mm/s, so the net displacement a stationary limb may make
+    # inside the window stays 100 mm/s * 0.5 s = 50 mm. The factor itself is uncertain -- ~3 from the example roll in
+    # Kobayashi's Fig. 3, ~12 from Siegel et al. (2024, 3.6 s supine to lateral) against
+    # MIMo's ~0.3 s -- so report the patterns for more than one value.
+    # 20.10.2026 300/83 stay fixed: they are what our paper from earlier this year used.
+    # Checked and rejected: Kobayashi's own rule Th = 10 % of the maximum dT gives Th = 28 ms on
+    # out_sacher_26-08-20 (max |dT| 284 ms over fits with R^2 >= 0.6; the raw maximum is 702 s
+    # from failed IA fits), i.e. a factor 8.8 and 880 mm/s. That makes 82.5 % of episodes
+    # 'Two Stationary'. The maximum grows with the number of trials (his 129, our 1797 x 4) and
+    # disagrees with the speed-based factor of ~5 from V_TR.
     parser.add_argument('--thresh', type=int, default=300,
-                        help="Speed threshold to use in Kobayashi Analysis to classify stationary limbs. Default: 300mm/sec.")
+                        help="Net displacement per time (mm/s) in the window below which IA/IL count as stationary. "
+                             "Default 300 = Kobayashi's 100 mm/s with time compressed 3x.")
     parser.add_argument('--range', type=int, default=83,
-                        help="Range around T_TR to use for classifying stationary limbs. Default 83ms.")
+                        help="Half-width (ms) of the window around T_TR for the stationary test, "
+                             "and Th for leading/synchronous/following. Default 83 = Kobayashi's "
+                             "250 ms with time compressed 3x.")
     parser.add_argument('--save_full_report', type=str, required=False,
                         help="Saves the full pattern report under this .csv name.")
-    parser.add_argument('--checkpoint', type=str, required=False, default='model_best.zip',
-                        help="Checkpoint file to load from each run directory. Default "
-                             "'model_best.zip', the peak under the reported evaluation protocol "
-                             "(RollOverEvalCallback) -- the last numbered checkpoint is not "
-                             "reliably the best one for off-policy runs.")
-    parser.add_argument('--goal', type=float, required=False, default=ROLL_THRESHOLD,
-                        help="desired_goal fed to the policy. Goal-conditioned runs (HER) are "
-                             "conditioned on it, so it must be the full roll. Default 0.95.")
-    parser.add_argument('--episode_steps', type=int, required=False, default=None,
-                        help="Episode horizon. Defaults to the one recorded in the run's "
-                             "data.yml, else 500.")
-    parser.add_argument('--seed0', type=int, required=False, default=1000,
-                        help="Episode i of every run is seeded with 'seed0 + i', so all runs "
-                             "face identical start states. Pass -1 for unseeded resets.")
     parser.add_argument('--save_velocities_npy', type=str, required=False,
                         help="Saves normalized mean and std velocities of TR, CA and CL to .npy.")
-    
+    parser.add_argument('--save_episode_velocities_npy', type=str, required=False,
+                        help="Saves the normalized velocities of every analysed episode to .npy, "
+                             "shape (n_episodes, 3), columns V_TR, V_CA, V_CL in 1/s.")
+    # 16.10.2026 --checkpoint, --goal, --episode_steps and --seed0 removed: they configured the
+    # rollouts, which kobayashi16_collect_episodes.py does now, and were read nowhere here.
+
     args = parser.parse_args()
     df = pd.read_csv(args.load_data, index_col=['Run', 'Episode', 'Time'])
-    
-    groupby_run = df.groupby('Run')
 
-    ax_displacement = None
+    groupby_run = df.groupby('Run')
 
     # Statistics of the runs. Includes:
     # V_TR, V_CA, V_CL: Velocities of maximum displacement after normalized & fitted to sigmoid.
@@ -416,18 +408,29 @@ if __name__ == '__main__':
         for episode, df_episode in df_run.groupby(['Episode']):
             episode = episode[0]
             # Crop DataFrame to the section relevant for our analysis. This until side lying.
-            milestone = None
             df_episode = crop_until_milestone(df_episode, milestone='Side_Lying')
 
-            if len(df_episode) <= 26:
+            if len(df_episode) <= MIN_SAMPLES:
                 print(f"Skipping run {run}, episode {episode}, because it is too short!")
                 continue
 
             df_episode = relabel_right_left_limbs_in_rolling_direction(df_episode)
             reorient_rollover(df_episode)
 
-            df_episode = resample_df_to_60hz(df_episode, target_fs=100.0)
-            df_episode = df_episode.apply(smooth_x_butterworth)
+            # 16.10.2026 Analyse on the recorded time axis. This used to go through
+            # resample_df_to_60hz(..., target_fs=100), i.e. 100 Hz -> 100 Hz, which only
+            # stretched time by N/(N-1) and threw the recorded times away, and then filtered
+            # with smooth_x_butterworth's default fs=60, which on 100 Hz data puts the 6 Hz
+            # cutoff at 10 Hz. Kobayashi's 60 Hz is his camera rate; nothing in the analysis
+            # needs it, and resampling to it would leave filtfilt fewer samples.
+            df_episode = df_episode.droplevel(['Run', 'Episode'])
+            df_episode.index = np.round(df_episode.index.values, 6)  # 30.00000000000003 -> 30.0
+            dt_ms = np.diff(df_episode.index.values)
+            if not np.allclose(dt_ms, dt_ms[0]):
+                raise ValueError(f"Run {run}, episode {episode}: samples are not equally spaced.")
+            fs = 1000.0 / dt_ms[0]
+            df_episode = df_episode.apply(lambda s: smooth_x_butterworth(s.values, fs=fs))
+
             entry_stats = analysis_kobayashi(df_episode, thresh=args.thresh, T_H=args.range)
 
             if entry_stats is None:
@@ -441,6 +444,8 @@ if __name__ == '__main__':
     df_stats = pd.DataFrame(stats_list)
     df_stats['Support_Pattern'] = df_stats.apply(classify_support, axis=1)
     df_stats['Movement_Pattern'] = df_stats.apply(classify_movement, axis=1)
+    df_stats['Movement_Pattern_Ext'] = df_stats.apply(classify_movement_extended, axis=1)
+    df_stats['Timing_Tuple'] = df_stats.apply(timing_tuple, axis=1)
 
     V_TR_mean = df_stats['V_TR'].mean()
     V_CA_mean = df_stats['V_CA'].mean()
@@ -449,20 +454,45 @@ if __name__ == '__main__':
     V_CA_std = df_stats['V_CA'].std()
     V_CL_std = df_stats['V_CL'].std()
 
-    print(f"V_TR_mean: {V_TR_mean}")
-    print(f"V_CA_mean: {V_CA_mean}")
-    print(f"V_CL_mean: {V_CL_mean}")
-    print(f"V_TR_std: {V_TR_std}")
-    print(f"V_CA_std: {V_CA_std}")
-    print(f"V_CL_std: {V_CL_std}")
+    # V is in normalised units (displacement range per second), as in Kobayashi's Fig. 6.
+    print(f"V_TR_mean: {V_TR_mean} 1/s")
+    print(f"V_CA_mean: {V_CA_mean} 1/s")
+    print(f"V_CL_mean: {V_CL_mean} 1/s")
+    print(f"V_TR_std: {V_TR_std} 1/s")
+    print(f"V_CA_std: {V_CA_std} 1/s")
+    print(f"V_CL_std: {V_CL_std} 1/s")
 
-    print(f"T_H mean: {df_stats['T_H'].mean()}")
+    print(f"T_H: {args.range} ms, stationary threshold: {args.thresh} mm/s")
+
+    n = len(df_stats)
+    print(f"\nSupport patterns (n = {n}):")
+    support_counts = df_stats['Support_Pattern'].value_counts()
+    for pattern in SUPPORT_PATTERNS:
+        count = support_counts.get(pattern, 0)
+        print(f"  {pattern:<36} {count:>5}  {100.0 * count / n:5.1f} %")
+    print(f"\nMovement patterns, Kobayashi's Table 1 / extended (n = {n}):")
+    table1_counts = df_stats['Movement_Pattern'].value_counts()
+    extended_counts = df_stats['Movement_Pattern_Ext'].value_counts()
+    for pattern in MOVEMENT_PATTERNS_EXTENDED:
+        table1 = f"{table1_counts.get(pattern, 0):>5}" if pattern in MOVEMENT_PATTERNS else "    -"
+        count = extended_counts.get(pattern, 0)
+        print(f"  {pattern:<3} {table1}  {count:>5}  {100.0 * count / n:5.1f} %")
+    residual = df_stats.loc[df_stats['Movement_Pattern_Ext'] == 'R', 'Timing_Tuple'].value_counts()
+    print(f"\nWhat remains in R ({residual.sum()} episodes, {len(residual)} combinations):")
+    for combination, count in residual.head(10).items():
+        print(f"  {count:>5}  {100.0 * count / n:5.1f} %  {combination}")
 
     if args.save_velocities_npy is not None:
         means_stds = np.array([V_TR_mean, V_CA_mean, V_CL_mean, V_TR_std, V_CA_std, V_CL_std])
         np.save(args.save_velocities_npy, means_stds)
 
-    df_patterns = df_stats[['Run', 'Episode', 'Support_Pattern', 'Movement_Pattern']]
+    # 22.10.2026 Per episode rather than mean/std, so the plot can show the distribution. Rows
+    # are the episodes that passed the torso R^2 check, in the order of df_stats.
+    if args.save_episode_velocities_npy is not None:
+        np.save(args.save_episode_velocities_npy, df_stats[['V_TR', 'V_CA', 'V_CL']].to_numpy())
+
+    df_patterns = df_stats[['Run', 'Episode', 'Support_Pattern', 'Movement_Pattern',
+                            'Movement_Pattern_Ext', 'Timing_Tuple']]
 
     if args.save_full_report is not None:
         df_patterns.to_csv(args.save_full_report)

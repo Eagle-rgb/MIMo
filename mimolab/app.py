@@ -220,9 +220,14 @@ def page_run(request: Request, run_id: str):
     if run is None:
         raise HTTPException(404, f"no run indexed at '{run_id}'")
     return templates.TemplateResponse(request, "run.html", {
-"run": run, "siblings": queries.siblings(run),
+        "run": run, "siblings": queries.siblings(run),
+        # 22.10.2026 The caption that warned how to read a tag used to be drawn into the figure.
+        # The figure is the thesis figure now and carries no such furniture, so the warning is
+        # page text -- it is guidance about the metric, not part of the plot.
+        "tag_notes": plots.TAG_NOTES,
         "stats": queries.stats(), "nav": "runs",
         "sweep": evals.sweep_rows(run_id, run["checkpoint_list"][-1]) if run["checkpoint_list"] else [],
+        "videos": evals.videos_of(run["path"]),
     })
 
 
@@ -240,6 +245,7 @@ def page_experiment(request: Request, date: str = Query(None), posture: str = Qu
         "jobs": [j for j in evals.recent(12) if j["kind"] in ("group", "dcee", "cee")],
         "dcee": evals.dcee_json(date, posture, name),
         "cee": evals.cee_json(date, posture, name),
+        "group_eval": evals.group_json(date, posture, name),
     })
 
 
@@ -255,6 +261,46 @@ def api_config(run_id: str):
     return PlainTextResponse(path.read_text(),
                              headers={"Content-Disposition":
                                       f'inline; filename="{Path(run_id).name}_data.yml"'})
+
+
+@app.post("/api/evals/render")
+def api_eval_render(run_id: str = Form(...), checkpoint: str = Form(...),
+                    starting_position: str = Form(""), render_frames: int = Form(0),
+                    fps: float = Form(0)):
+    """Queue 'illustrations.py --test --render_video' on one checkpoint."""
+    try:
+        job = evals.submit_render(run_id, checkpoint,
+                                  starting_position=starting_position or None,
+                                  render_frames=bool(render_frames), fps=fps or None)
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError) as exc:
+        raise HTTPException(400, str(exc))
+    return JSONResponse({"job": job, "queue": evals.status()})
+
+
+@app.get("/api/video/{run_id:path}")
+def api_video(run_id: str, name: str = Query(...), v: str = Query("")):
+    """One rendered video out of a run directory.
+
+    The name is resolved against that directory and must still be inside it afterwards: a run id
+    reaches this from the URL, so '../' in either part would otherwise serve any file on the
+    machine that happens to end in .mp4.
+
+    'v' is the file's mtime, carried by the page so that re-rendering a checkpoint is a new URL;
+    it is not read here. The name alone is stable across renders, and the bytes behind it are
+    not, so the response additionally refuses to be reused without asking.
+    """
+    run = db.one("SELECT path FROM runs WHERE run_id=?", (run_id,))
+    if run is None:
+        raise HTTPException(404, run_id)
+    directory = Path(run["path"]).resolve()
+    path = (directory / name).resolve()
+    if path.parent != directory or path.suffix != ".mp4" or not path.exists():
+        raise HTTPException(404, name)
+    # Served from the H.264 cache: what illustrations.py writes is MPEG-4 Part 2, which the
+    # browser will not play. Falls back to the file itself when there is no ffmpeg.
+    return FileResponse(evals.playable(path), media_type="video/mp4",
+                        headers={"Content-Disposition": f'inline; filename="{path.name}"',
+                                 "Cache-Control": "no-cache"})
 
 
 @app.post("/api/evals/group")
@@ -301,20 +347,25 @@ def api_eval_log(job_id: str, lines: int = 200):
 
 
 @app.get("/api/evals/{job_id}/json")
-def api_eval_json(job_id: str):
-    """The stored --group payload, downloaded under a name that says which experiment it is.
+def api_eval_json(job_id: str, download: int = Query(0)):
+    """The stored payload of an evaluation, exactly as eval_rollover.py wrote it.
 
-    The file itself lives permanently in .mimolab/evals/ under its job id, which is unambiguous
-    but unreadable; a notebook wants 'leftarm_supine_26-09-06.json'. Same bytes either way -- this
-    only renames on the way out.
+    '?download=1' attaches it under a name that says which experiment it is: the file lives
+    permanently in .mimolab/evals/ under its job id, which is unambiguous but unreadable, and a
+    notebook wants 'leftarm_supine_26-09-06.json'. Plain, it is served inline, so a click opens
+    the raw JSON in the browser instead of landing in the downloads folder. Same bytes either way
+    -- this only decides the Content-Disposition.
     """
     job = evals.job(job_id)
     path = (job or {}).get("run_path")
     if not path or not str(path).endswith(".json") or not os.path.exists(path):
         raise HTTPException(404, "no stored payload for this evaluation")
     name = plots.slug((job.get("label") or job_id).split(" (")[0])
+    filename = f"{name}_{time.strftime('%y-%m-%d')}.json"
+    if download:
+        return FileResponse(path, media_type="application/json", filename=filename)
     return FileResponse(path, media_type="application/json",
-                        filename=f"{name}_{time.strftime('%y-%m-%d')}.json")
+                        headers={"Content-Disposition": f'inline; filename="{filename}"'})
 
 
 @app.get("/api/evals/jobs")
@@ -333,6 +384,7 @@ def page_analysis(request: Request):
 "params": params, "selected": selected,
         "warning": plots.horizon_warning(selected), "stats": queries.stats(),
         "tags": queries.tags_for(selected), "nav": "analysis",
+        "tag_notes": plots.TAG_NOTES,
         "series": queries.series_of(selected),
         # Only evaluations of runs this page is actually showing.
         "eval_files": evals.group_jsons(run_ids=selected),
@@ -354,8 +406,12 @@ def _chart(data, fmt, filename):
                     headers={"Cache-Control": "no-store"})
 
 
-def _theme(value):
-    return value if value in ("light", "dark") else "light"
+# 22.10.2026 Charts are always drawn in results/icdlplot.py's style, which is a style for paper:
+# light, serif, on white. The app's dark theme stops at the figure, as it does in a document
+# viewer -- a dark-mode figure is never what the thesis gets, and a preview that differs from the
+# export is not a preview. The 'theme' query parameter is still accepted so older links work.
+def _theme(_value=None):
+    return "light"
 
 
 def _export_name(stem, fmt, extra=None):
@@ -374,7 +430,6 @@ def plot_curve(request: Request,
                aggregate: int = Query(0),
                smooth: int = Query(1),
                column: str = Query("double"),
-               style: str = Query("screen"),
                band: str = Query("minmax"),
                xlabel: str = Query(None),
                ylabel: str = Query(None),
@@ -411,15 +466,9 @@ def plot_curve(request: Request,
             colors[key] = picked
 
     fmt = "pdf" if request.url.path.endswith(".pdf") else "png"
-    thesis = style == "thesis"
-    sized = fmt == "pdf" or thesis
-    # A PDF is going into a document, so it is always rendered light -- a dark-mode figure pasted
-    # into a thesis is never what was wanted. A thesis preview is light for the same reason.
-    with plots.render_as(fmt, column if sized else None,
-                         style="thesis" if thesis else "screen",
-                         size=plots.clamp_size(figw, figh) if sized else None):
-        data = plots.curve(run_ids, tag,
-                           theme="light" if (fmt == "pdf" or thesis) else _theme(theme),
+    # The PNG and the PDF are the same figure at the same size -- the preview is the page.
+    with plots.render_as(fmt, column, size=plots.clamp_size(figw, figh)):
+        data = plots.curve(run_ids, tag, theme=_theme(),
                            aggregate=bool(aggregate), smooth=max(1, min(51, smooth)),
                            label_overrides=overrides, band=band,
                            xlabel=xlabel, ylabel=ylabel,
@@ -436,9 +485,9 @@ def plot_age_grid(request: Request, theme: str = Query("light"),
     params = params_of(request)
     run_ids = request.query_params.getlist("run")
     fmt = "pdf" if request.url.path.endswith(".pdf") else "png"
-    with plots.render_as(fmt, column if fmt == "pdf" else None):
+    with plots.render_as(fmt, column):
         data = plots.age_grid(queries.age_grid(params, run_ids=run_ids or None),
-                              theme="light" if fmt == "pdf" else _theme(theme))
+                              theme=_theme())
     return _chart(data, fmt, _export_name("embodiment_grid", fmt))
 
 
@@ -571,8 +620,8 @@ def plot_goal_response(request: Request, run: str, checkpoint: str,
                        theme: str = Query("light"), column: str = Query("single")):
     rows = evals.sweep_rows(run, checkpoint)
     fmt = "pdf" if request.url.path.endswith(".pdf") else "png"
-    with plots.render_as(fmt, column if fmt == "pdf" else None):
-        data = plots.goal_response(rows, theme="light" if fmt == "pdf" else _theme(theme),
+    with plots.render_as(fmt, column):
+        data = plots.goal_response(rows, theme=_theme(),
                                    title=f"Goal response -- {checkpoint}")
     label = db.one("SELECT model_name FROM runs WHERE run_id=?", (run,))
     stem = f"goal_response_{(label['model_name'] if label else 'run')}"

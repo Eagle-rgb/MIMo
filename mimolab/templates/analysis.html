@@ -41,11 +41,8 @@
     <div class="chartbar">
       <span class="label">Figure</span>
       <span class="spacer"></span>
-      <label class="inline" for="style">Style</label>
-      <select id="style">
-        <option value="screen">Screen</option>
-        <option value="thesis">Thesis</option>
-      </select>
+{# 22.10.2026 No style selector any more: every figure in the app is drawn in
+     results/icdlplot.py's style, so the chart on the page is the PDF the export writes. #}
       <label class="inline" for="column">Width</label>
       <select id="column">
         <option value="double">2 columns &middot; 5.6 in</option>
@@ -57,7 +54,8 @@
 
     <details class="figopts" id="figopts">
       <summary>Legend labels and axes</summary>
-      <p class="hint">The figure is rendered at its final size, so
+      <p class="hint">The figure is rendered at its final size in the style of
+        <code>results/icdlplot.py</code>, so what you see is the exported PDF and
         <code>\includegraphics</code> needs no <code>width=</code>. Leave a label empty to keep
         the run name.</p>
 
@@ -130,6 +128,10 @@
       <img id="mainchart" alt="Training curve"
         data-chart-base="/api/plot/curve.png?{% for r in selected %}run={{ r|urlencode }}&amp;{% endfor %}">
     </div>
+    {# How to read the selected tag. It used to be italic text inside the figure; the figure is
+       the thesis figure now, so the guidance lives on the page instead of in the graphic. #}
+    <p class="hint" id="tagnote" hidden></p>
+    <script type="application/json" id="tagnotes">{{ tag_notes|tojson }}</script>
   </div>
 
   <div class="panel" style="margin-top:.9rem">

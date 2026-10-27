@@ -287,6 +287,27 @@ def test_age_curriculum_ladder():
           inverse._get_age_for_step(0) == staged._get_age_for_step(10 ** 9),
           f"{inverse._get_age_for_step(0):g} vs {staged._get_age_for_step(10 ** 9):g}")
 
+    # 20.10.2026 '--mgc_start_day' / '--mgc_end_day'.
+    from mimoEnv.envs.morphological_curriculum import DAYS_PER_MONTH
+    explicit = make_curriculum_callback(argparse.Namespace(
+        mgc='growth', mgc_stages=30, mgc_start_day=30, mgc_end_day=270, **common))
+    check("days 30-270 are the default range exactly", explicit.ages == staged.ages)
+    lampl = make_curriculum_callback(argparse.Namespace(
+        mgc='growth', mgc_stages=14, mgc_start_day=90, mgc_end_day=218, mgc_interval_cv=0.55,
+        mgc_jump_cv=0.32, mgc_seed=3, **common))
+    days = [age * DAYS_PER_MONTH for age in lampl.ages]
+    check("a day range sets the first and last rung, also when varied",
+          abs(days[0] - 90) < 1e-9 and abs(days[-1] - 218) < 1e-9 and len(days) == 14,
+          f"day {days[0]:g} -> {days[-1]:g}, {len(days)} rungs")
+    for bad, why in ((dict(mgc_stages=None, mgc_start_day=90), "without --mgc_stages"),
+                     (dict(mgc_stages=14, mgc_start_day=218, mgc_end_day=90), "backwards"),
+                     (dict(mgc_stages=14, mgc_end_day=800), "beyond 24 months")):
+        try:
+            make_curriculum_callback(argparse.Namespace(mgc='growth', **bad, **common))
+            check(f"a day range {why} raises", False, "it did not")
+        except ValueError:
+            check(f"a day range {why} raises", True)
+
 
 def test_age_curriculum_variance():
     """ '--mgc_interval_cv' / '--mgc_jump_cv' vary the ladder without breaking what it promises.

@@ -13,9 +13,12 @@ import contextlib
 import contextvars
 import importlib.util
 import io
+import json
 import math
 import re
 from pathlib import Path
+
+from cycler import Cycler
 
 import matplotlib
 matplotlib.use("Agg")
@@ -26,22 +29,11 @@ import yaml
 from . import db
 from .config import SETTINGS
 
-# Categorical slots 1-8, in the fixed order the palette defines.
-SERIES_LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100",
-                "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
-SERIES_DARK = ["#3987e5", "#d95926", "#199e70", "#c98500",
-               "#d55181", "#008300", "#9085e9", "#e66767"]
-
-# Sequential blue, 100 -> 700, for magnitude (the age grid).
-SEQ_LIGHT = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7",
-             "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"]
-
-THEMES = {
-    "light": {"ink": "#131920", "muted": "#5C6472", "faint": "#9AA3AE",
-              "grid": "#DFE3E8", "surface": "#FFFFFF", "series": SERIES_LIGHT},
-    "dark": {"ink": "#E2E7EC", "muted": "#A3AEBA", "faint": "#6E7883",
-             "grid": "#2C363F", "surface": "#161D24", "series": SERIES_DARK},
-}
+# 22.10.2026 The app's own two palettes -- eight categorical slots per theme plus a sequential
+# blue for the age grid -- are gone, with the screen style they belonged to. Every figure is drawn
+# in results/icdlplot.py's inks now (thesis_colors(), age_colors(), ink()), so the app cannot show
+# one palette and the exported PDF another. The 'theme' arguments below are kept and ignored: a
+# figure is a figure on paper, and the app's dark theme stops at its edge.
 
 HEADLINE_TAG = "rollout/ep_rho_max_mean"
 
@@ -88,16 +80,22 @@ RC_BLOCKED = {"savefig.bbox", "savefig.pad_inches", "backend", "interactive"}
 _ICDL_CACHE = {}
 
 
-def icdl_rc():
-    """The rcParams results/icdlplot.py sets, read live from the file (cached on its mtime)."""
+def _icdl():
+    """What results/icdlplot.py defines: (rcParams diff, palette), cached on the file's mtime.
+
+    22.10.2026 The palette is read from the module's own names (CYCLE, COLORS) rather than from
+    the rcParams, because the age ramp is not an rcParam at all -- and for the same reason the
+    style is read from the file: a figure drawn here has to use the inks a results/ script uses,
+    not a copy of them that drifts on the next edit there.
+    """
     try:
         mtime = ICDL_PATH.stat().st_mtime
     except OSError:
-        return {}
+        return {}, {}
     if _ICDL_CACHE.get("mtime") == mtime:
-        return dict(_ICDL_CACHE["rc"])
+        return dict(_ICDL_CACHE["rc"]), dict(_ICDL_CACHE["palette"])
 
-    rc = {}
+    rc, palette = {}, {}
     try:
         with matplotlib.rc_context():
             before = dict(matplotlib.rcParams)
@@ -106,11 +104,26 @@ def icdl_rc():
             spec.loader.exec_module(module)
             rc = {k: v for k, v in matplotlib.rcParams.items()
                   if before.get(k) != v and k not in RC_BLOCKED}
+            palette = {
+                "cycle": [matplotlib.colors.to_hex(c) for c in getattr(module, "CYCLE", [])],
+                "ages": {int(age): matplotlib.colors.to_hex(c)
+                         for age, c in getattr(module, "COLORS", {}).items()},
+                # The named chrome inks, for the few marks that are neither a series nor an
+                # rcParam: a reference line, a shaded span, the "+n more" entry in a legend.
+                "inks": {name: matplotlib.colors.to_hex(getattr(module, name))
+                         for name in ("INK", "MUTED", "SLATE", "PALE", "LINE", "SUNK")
+                         if isinstance(getattr(module, name, None), str)},
+            }
     except Exception:
         # A syntax error in the analysis script must not take the app's charts down with it.
-        rc = {}
-    _ICDL_CACHE.update(mtime=mtime, rc=rc)
-    return dict(rc)
+        rc, palette = {}, {}
+    _ICDL_CACHE.update(mtime=mtime, rc=rc, palette=palette)
+    return dict(rc), dict(palette)
+
+
+def icdl_rc():
+    """The rcParams results/icdlplot.py sets, read live from the file (cached on its mtime)."""
+    return _icdl()[0]
 
 
 def validate_rc(mapping):
@@ -183,21 +196,47 @@ def paper_rc():
     return rc
 
 
-# The thesis text block is 5.6 in wide, so "2 columns" is the full text width and "1 column" is
-# half of it. A chart on screen is much wider than that, so the export is not the screen figure
-# re-encoded -- it is re-laid out at the target width. Heights keep the previous aspect ratios.
-COLUMN_WIDTHS = {"single": (2.8, 2.1), "double": (5.6, 3.1)}
+def rc_json(rc=None):
+    """The paper style as a JSON object, for handing to a results/ script on its command line.
 
-# results/training_plot_no_sig.py draws a square 3x3 in figure; the reference figure
-# (results/proprio_ablations/26-08-12_proprio_ablations.pdf) is that shape. A thesis figure is
-# rendered at its final size so \includegraphics needs no scaling -- scaling is what makes the
-# type in one figure disagree with the type in the next.
+    22.10.2026 Not every rcParam is a JSON value, and one of them took the whole DCEE export
+    down: icdlplot.py sets 'axes.prop_cycle', and json.dumps answers a Cycler with "Object of
+    type Cycler is not JSON serializable", so the figure never got drawn. A cycler travels as the
+    string matplotlib's own matplotlibrc syntax uses, which rcParams.update() parses back into
+    one; a tuple (grid.linestyle) arrives as a list, which matplotlib accepts. Anything else that
+    will not serialise is dropped rather than guessed at -- the receiving script imports
+    icdlplot.py itself, so a dropped key falls back to the house style, not to the default style.
+    """
+    out = {}
+    for key, value in (paper_rc() if rc is None else rc).items():
+        if isinstance(value, Cycler):
+            value = " + ".join(f"cycler({name!r}, {list(values)!r})"
+                               for name, values in value.by_key().items())
+        try:
+            json.dumps(value)
+        except TypeError:
+            continue
+        out[key] = value
+    return json.dumps(out)
+
+
+# The thesis text block is 5.6 in wide, so "2 columns" is the full text width and "1 column" is
+# half of it. results/training_plot_no_sig.py draws a 5.6 x 3 in figure; the reference figure
+# (results/proprio_ablations/26-08-12_proprio_ablations.pdf) is that shape. A figure is rendered
+# at its final size so \includegraphics needs no scaling -- scaling is what makes the type in one
+# figure disagree with the type in the next, and it is why the preview is drawn at this size too
+# rather than as a larger drawing of the same data. (A second, wider set of sizes for the screen
+# style lived beside this one until 22.10.2026.)
 THESIS_SIZES = {"single": (2.8, 2.6), "double": (5.6, 2.9)}
 
 # A figure that has to match a neighbour on the page, or a wide one for a landscape plate, is not
 # covered by two presets -- so an explicit size wins over the column. Clamped: below ~1.5 in the
 # 10 pt type and the tick labels do not fit, and above 20 in a PDF page stops being a figure.
 SIZE_LIMITS = (1.5, 20.0)
+
+# A preview is the page rasterised, so it is the page size at a screen-readable resolution rather
+# than a bigger drawing: at 110 dpi a 5.6 in figure is 616 px and the browser upscales it.
+PREVIEW_DPI = 200
 
 
 def clamp_size(width, height):
@@ -209,27 +248,52 @@ def clamp_size(width, height):
     height = float(height) if height else width / 1.4
     return (min(max(width, lo), hi), min(max(height, lo), hi))
 
-# matplotlib's "tab" categorical cycle, reordered so the first four are orange, grey, green and
-# blue -- the colours of the reference figure (example_plot.png). Named colours rather than hex so
-# a figure drawn here and one drawn by a results/ script asking for "tab:orange" are the same ink.
-# The tail is the rest of the cycle, for selections wider than four series.
-TAB_COLORS = ["tab:orange", "tab:gray", "tab:green", "tab:blue",
-              "tab:red", "tab:purple", "tab:brown", "tab:pink", "tab:olive", "tab:cyan"]
+# 22.10.2026 The thesis palette is results/icdlplot.py's CYCLE, read from the file the way the
+# rcParams are. It was matplotlib's tab cycle reordered to orange / grey / green / blue, after the
+# old reference figure (example_plot.png) -- which is why the learning curves came out of here in
+# a different palette than the DCEE grid and the success bars they sit beside in the document.
+# The tail is the rest of the tab cycle, for a selection wider than the house cycle.
+TAB_TAIL = ["#d62728", "#9467bd", "#8c564b", "#e377c2", "#bcbd22", "#17becf"]
 
-# The same values as hex, for anything that cannot resolve a matplotlib colour name -- the legend
-# swatches in the browser (static/app.js mirrors this list).
-TAB_HEX = ["#ff7f0e", "#7f7f7f", "#2ca02c", "#1f77b4",
-           "#d62728", "#9467bd", "#8c564b", "#e377c2", "#bcbd22", "#17becf"]
+# What a paper figure falls back to when icdlplot.py cannot be read at all -- a syntax error while
+# it is being edited must not leave a chart with no colours. The old reference figure's four.
+FALLBACK_COLORS = ["#ff7f0e", "#7f7f7f", "#2ca02c", "#1f77b4"] + TAB_TAIL
 
-# results/icdlplot.py's age ramp, which the age figures in the thesis are drawn in. Age 9 is not a
-# colour of its own there -- icdlplot maps it to "tab:orange" -- so it is a note on that swatch
-# rather than an eleventh entry, and picking "age 9" and "tab:orange" cannot yield two inks.
-AGE_COLORS = {1: "#808080", 3: "#aa805a", 6: "#d57f34", 9: "#ff7f0e"}
 
-# What the per-series colour picker offers. A series colour normally follows its position in the
-# legend; an explicit pick overrides that, and is validated against this list rather than trusted,
-# so a hand-edited URL cannot push an arbitrary string into matplotlib.
-PICKER_COLORS = TAB_HEX + [c for c in AGE_COLORS.values() if c not in TAB_HEX]
+def thesis_colors():
+    """Series colours for a paper figure, in the order colour follows position in."""
+    cycle = _icdl()[1].get("cycle") or []
+    if not cycle:
+        return list(FALLBACK_COLORS)
+    return cycle + [c for c in TAB_TAIL if c not in cycle]
+
+
+def age_colors():
+    """icdlplot.py's age ramp as {1: hex, 3: hex, 6: hex, 9: hex} -- the ink the age figures use."""
+    return _icdl()[1].get("ages") or {}
+
+
+# What a mark falls back to when icdlplot.py cannot be read; the house values as of 22.10.2026.
+FALLBACK_INKS = {"INK": "#18202b", "MUTED": "#5a6574", "SLATE": "#6d7686",
+                 "PALE": "#bcc4cf", "LINE": "#d5dbe2", "SUNK": "#e9edf1"}
+SLATE_FALLBACK = FALLBACK_INKS["SLATE"]
+
+
+def ink(name):
+    """One of icdlplot.py's named chrome inks: INK, MUTED, SLATE, PALE, LINE, SUNK."""
+    return (_icdl()[1].get("inks") or {}).get(name) or FALLBACK_INKS[name]
+
+
+def picker_colors():
+    """What the per-series colour picker offers: the thesis palette, then the age ramp.
+
+    A series colour normally follows its position in the legend; an explicit pick overrides that,
+    and is validated against this list rather than trusted, so a hand-edited URL cannot push an
+    arbitrary string into matplotlib. An age whose ink is already in the palette (age 1 is
+    icdlplot's SLATE) is not repeated -- two entries would mean two swatches for one ink.
+    """
+    colors = thesis_colors()
+    return colors + [c for c in age_colors().values() if c not in colors]
 
 
 def valid_color(value):
@@ -237,7 +301,7 @@ def valid_color(value):
     if not value:
         return None
     value = value.strip().lower()
-    return value if value in PICKER_COLORS else None
+    return value if value in picker_colors() else None
 
 # Render options for the request being served. A ContextVar rather than module state because
 # matplotlib's rcParams are global and FastAPI serves sync handlers on a threadpool: two
@@ -246,34 +310,28 @@ _OPTS = contextvars.ContextVar("mimolab_render_opts", default=None)
 
 
 def _opts():
-    return _OPTS.get() or {"fmt": "png", "paper": False, "size": None, "thesis": False,
-                           "exact": False}
+    return _OPTS.get() or {"fmt": "png", "size": None, "exact": False}
 
 
 @contextlib.contextmanager
-def render_as(fmt="png", column=None, style="screen", size=None):
-    """Render everything inside this block as 'fmt', optionally at a fixed size.
+def render_as(fmt="png", column=None, size=None):
+    """Render everything inside this block as 'fmt', at the thesis size for 'column'.
 
-    style="thesis" additionally applies the paper typography on screen, so the PNG in the browser
-    is a preview of the PDF rather than a differently-styled cousin. An explicit 'size' (a
-    (width, height) pair in inches) overrides the column preset.
+    22.10.2026 There is one style and it is results/icdlplot.py's. The app used to draw its charts
+    in a screen style -- sans type, the data-viz palette, a framed axes, its own grid -- and only
+    switch to the paper style for an export or when the Analysis page was set to "thesis". So the
+    figure on the page was never the figure that came out of the export, which is the one thing a
+    preview has to be. Every chart is now rendered inside the paper rcParams, so what the browser
+    shows is the PDF, rasterised.
+
+    An explicit 'size' (a (width, height) pair in inches) overrides the column preset; without
+    either, the figure keeps _figure's default proportions.
     """
-    thesis = style == "thesis"
-    paper = fmt == "pdf" or thesis
     exact = bool(size)
-    if size:
-        pass
-    elif column:
-        size = (THESIS_SIZES if thesis else COLUMN_WIDTHS).get(column)
-    else:
-        size = THESIS_SIZES["single"] if thesis else None
-    token = _OPTS.set({"fmt": fmt, "paper": paper, "size": size, "thesis": thesis,
-                       "exact": bool(exact)})
+    size = size or (THESIS_SIZES.get(column) if column else None)
+    token = _OPTS.set({"fmt": fmt, "size": size, "exact": exact})
     try:
-        if paper:
-            with plt.rc_context(paper_rc()):
-                yield
-        else:
+        with plt.rc_context(paper_rc()):
             yield
     finally:
         _OPTS.reset(token)
@@ -354,39 +412,24 @@ TAG_NOTES = {
 }
 
 
-def _figure(theme, width=9.0, height=4.6):
-    t = THEMES[theme]
-    opts = _opts()
-    size = opts["size"]
-    if size and (opts.get("thesis") or opts.get("exact")):
-        # A thesis figure is placed at its final size, so both dimensions are prescribed.
+def _figure(theme=None, width=9.0, height=4.6):
+    """A figure in the house style. 'theme' is accepted and ignored -- see the note above."""
+    size = _opts()["size"]
+    if size:
+        # A figure is placed at its final size, so both dimensions are prescribed.
         width, height = size
-    elif size:
-        # Keep the caller's aspect ratio, but honour the requested column width.
-        width, height = size[0], size[0] * (height / width)
-    # Paper figures are laid out constrained so everything fits *inside* the requested size.
-    # With bbox_inches="tight" the page grows to whatever the legend and labels need, and a
-    # figure asked for at 3.5 in comes out at 7.65 in -- useless for a column.
-    fig, ax = plt.subplots(figsize=(width, height), dpi=110,
-                           layout="constrained" if _opts()["paper"] else None)
-    fig.patch.set_alpha(0.0)
-    ax.set_facecolor("none")
-    if opts["paper"]:
-        # example_plot.png is framed on all four sides at axes.linewidth, in ink rather than in
-        # the app's grey: on paper the frame is part of the figure, not a screen affordance.
-        for side in ax.spines:
-            ax.spines[side].set_color(t["ink"])
-        ax.tick_params(colors=t["ink"], length=3.5)
-    else:
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
-        for side in ("left", "bottom"):
-            ax.spines[side].set_color(t["grid"])
-            ax.spines[side].set_linewidth(0.8)
-        ax.tick_params(colors=t["muted"], labelsize=8.5, length=3, width=0.8)
-    ax.grid(True, color=t["grid"], linewidth=0.6, alpha=0.7)
-    ax.set_axisbelow(True)
-    return fig, ax, t
+    # Laid out constrained so everything fits *inside* the requested size. With bbox_inches="tight"
+    # the page grows to whatever the legend and labels need, and a figure asked for at 3.5 in comes
+    # out at 7.65 in -- useless for a column.
+    fig, ax = plt.subplots(figsize=(width, height), dpi=PREVIEW_DPI, layout="constrained")
+    # 22.10.2026 The chrome is results/icdlplot.py's and nothing else: top and right spines
+    # dropped, the rest and the x ticks in its pale grey, no y tick marks, and a dashed horizontal
+    # grid the values are read off. All of that is in the rcParams this runs under, so following
+    # the house style means touching none of it. The app used to frame the axes on all four sides
+    # in ink and draw its own grid on both of them, after example_plot.png -- which is what made a
+    # learning curve look like a different figure family than the DCEE grid and the success bars
+    # beside it on the page.
+    return fig, ax
 
 
 def _emit(fig):
@@ -398,15 +441,20 @@ def _emit(fig):
         fig.savefig(buf, format="pdf", dpi=300, facecolor="white", edgecolor="none",
                     bbox_inches=None)
     else:
-        fig.savefig(buf, format="png", transparent=True, bbox_inches="tight", pad_inches=0.25)
+        # 22.10.2026 The PNG is the same page, rasterised: white like the PDF (a transparent
+        # figure in the app's dark theme showed grey-on-dark type that is not what the document
+        # gets), uncropped (a tight box moves the margins, so the preview would be a different
+        # layout than the export), at PREVIEW_DPI so a 5.6 in page is still sharp in the browser.
+        fig.savefig(buf, format="png", dpi=PREVIEW_DPI, facecolor="white", edgecolor="none",
+                    bbox_inches=None)
     plt.close(fig)
     return buf.getvalue()
 
 
 def _placeholder(theme, message):
-    fig, ax, t = _figure(theme, height=2.2)
+    fig, ax = _figure(theme, height=2.2)
     ax.axis("off")
-    ax.text(0.5, 0.5, message, ha="center", va="center", color=t["muted"], fontsize=10)
+    ax.text(0.5, 0.5, message, ha="center", va="center", color=ink("MUTED"), fontsize=10)
     return _emit(fig)
 
 
@@ -459,18 +507,14 @@ def curve(run_ids, tag, theme="light", aggregate=False, smooth=1, title=None,
     if not series:
         return _placeholder(theme, f"no '{tag}' logged for this selection")
 
-    thesis = _opts().get("thesis")
     label_overrides = label_overrides or {}
-    fig, ax, t = _figure(theme)
-    # A thesis figure follows results/icdlplot.py's palette; the app's own charts follow the
-    # data-viz palette. Same data, two audiences.
-    # A thesis figure follows the tab palette; the app's own charts follow the data-viz palette.
-    # The band is the line's own colour at low alpha -- the tab colours are line inks already and
-    # need no separate pale variant.
-    colors = TAB_COLORS if thesis else t["series"]
+    fig, ax = _figure(theme)
+    # results/icdlplot.py's palette, here as in the thesis. The band is the line's own colour at
+    # low alpha -- these are line inks already and need no separate pale variant.
+    colors = thesis_colors()
     color_overrides = color_overrides or {}
 
-    def ink(index, key):
+    def series_ink(index, key):
         """The colour of series 'index': its picked colour, else its position in the palette."""
         return color_overrides.get(key) or colors[index % len(colors)]
 
@@ -534,19 +578,13 @@ def curve(run_ids, tag, theme="light", aggregate=False, smooth=1, title=None,
                 detail = (f"n={len(members)}" if key[1] in base_label
                           else f"{key[1]}, n={len(members)}")
                 label = f"{base_label} ({detail})"
-            shade = ink(i, _series_key(key))
-            ax.fill_between(grid, lower, upper,
-                            color=shade, alpha=0.30 if thesis else 0.15, linewidth=0)
-            # linewidth=None takes rcParams['lines.linewidth'], i.e. icdlplot's 3.0.
-            ax.plot(grid, mean, color=shade,
-                    linewidth=None if thesis else 2.0, label=label, solid_capstyle="round")
-            if len(items) <= 4 and not _opts()["paper"] and not thesis:
-                ax.annotate(labels[key], xy=(grid[-1], mean[-1]),
-                            xytext=(6, 0), textcoords="offset points",
-                            color=shade, fontsize=8, va="center", fontweight="semibold")
+            shade = series_ink(i, _series_key(key))
+            ax.fill_between(grid, lower, upper, color=shade, alpha=0.30, linewidth=0)
+            # linewidth=None takes rcParams['lines.linewidth'], i.e. icdlplot's.
+            ax.plot(grid, mean, color=shade, label=label, solid_capstyle="round")
         if folded:
             n = sum(len(m) for _, m in folded)
-            ax.plot([], [], color=t["faint"], linewidth=2.0,
+            ax.plot([], [], color=ink("PALE"),
                     label=f"+{len(folded)} more groups ({n} runs) not shown")
     else:
         keys = {}
@@ -570,46 +608,26 @@ def curve(run_ids, tag, theme="light", aggregate=False, smooth=1, title=None,
                 label = (label_overrides.get(run_id)
                          or f"{names.get(row['model_name'], shorten(row['model_name']))}{seed}")
             ax.plot(np.asarray(steps), _smooth(np.asarray(vals), smooth),
-                    color=ink(i, keys.get(run_id, "")), linewidth=None if thesis else 1.8,
+                    color=series_ink(i, keys.get(run_id, "")),
                     label=label, solid_capstyle="round")
         if len(series) > len(shown):
-            ax.plot([], [], color=t["faint"], linewidth=1.8,
+            ax.plot([], [], color=ink("PALE"),
                     label=f"+{len(series) - len(shown)} more runs not shown")
 
-    paper = _opts()["paper"]
-    ink = t["ink"] if thesis else t["muted"]
-    ax.set_xlabel(xlabel or ("Steps" if thesis else "environment steps"),
-                  color=ink, fontsize=None if paper else 9)
-    ax.set_ylabel(ylabel or (PRETTY_Y.get(tag, tag.split("/")[-1]) if thesis
-                             else tag.split("/")[-1]),
-                  color=ink, fontsize=None if paper else 9)
+    # 22.10.2026 The axis labels, the title and the grid are icdlplot's rcParams -- its muted grey
+    # for the labels, its ink for the title. Passing a colour, a size or a grid style here is
+    # exactly how this chart used to override the house style, so it passes none of them. The tag
+    # name as a bold sans title and the italic caption under it went the same way: they were
+    # screen furniture, and the page they are previewing has neither.
+    ax.set_xlabel(xlabel or "Steps")
+    ax.set_ylabel(ylabel or PRETTY_Y.get(tag, tag.split("/")[-1]))
     if ylim:
         ax.set_ylim(*ylim)
-    if thesis:
-        # The reference figure's grid: dotted, faint, behind the data.
-        ax.grid(True, linestyle=":", alpha=0.8, color=t["faint"], linewidth=0.7)
-        ax.tick_params(colors=ink)
     ax.margins(x=0.02)
-    # The italic caption is on-screen guidance about how to read the metric. A figure in a
-    # document gets its caption from the document, and at 3.5 in the line runs off the page.
-    note = None if paper else TAG_NOTES.get(tag)
-    if thesis:
-        # No title: the figure gets its caption from the document, and a title inside the
-        # graphic duplicates it on the page.
-        if title:
-            ax.set_title(title, color=ink, loc="center")
-    else:
-        ax.set_title(title or tag, color=t["ink"], fontsize=None if paper else 11.5, loc="left",
-                     pad=26 if note else 12, fontweight="semibold")
-    if note:
-        ax.text(0, 1.015, note, transform=ax.transAxes, color=t["muted"], fontsize=8.2,
-                va="bottom", style="italic")
-
-    if tag == HEADLINE_TAG and not thesis:
-        ax.axhline(0.95, color=t["faint"], linewidth=1.0, linestyle=(0, (4, 3)))
-        # Right-aligned: the upper left is where the earliest data and the busiest labels sit.
-        ax.text(0.998, 0.95, "roll threshold 0.95 ", transform=ax.get_yaxis_transform(),
-                color=t["muted"], fontsize=8, va="bottom", ha="right")
+    # No title unless one is asked for: the figure gets its caption from the document, and a
+    # title inside the graphic duplicates it on the page.
+    if title:
+        ax.set_title(title, loc="center")
 
     # Legend below the axes by default, never over the data -- but an explicit placement wins in
     # every style. legend_loc used to be read on the thesis path alone, so choosing "upper left"
@@ -617,37 +635,18 @@ def curve(run_ids, tag, theme="light", aggregate=False, smooth=1, title=None,
     # control looked broken. Same for the legend title, which now applies wherever the legend goes.
     handles, legend_labels = ax.get_legend_handles_labels()
     if handles:
-        placed = bool(legend_loc) and legend_loc != "best"
-        if thesis or placed:
-            # Inside the axes, like example_plot.png: at 3.4 in a legend below the axes eats a
-            # third of the height. Frameless, as in the reference -- the placement is the user's
-            # choice, so it goes where the data is not.
-            legend = ax.legend(handles, legend_labels, loc=legend_loc or "best",
-                               title=legend_title, frameon=False,
-                               borderpad=0.4, labelspacing=0.3, handlelength=1.6)
-            # Constrained layout counts an in-axes legend as content and shrinks the axes to fit
-            # it, so a long legend at single-column width squeezes the plot into a third of the
-            # page. In the reference figure the legend sits *over* the axes and the data area is
-            # full width -- which is the whole point of placing it inside.
-            legend.set_in_layout(False)
-        elif paper:
-            # "outside" is what makes constrained layout *reserve* room for the legend. With the
-            # axes-anchored version it lands on top of the x-axis label at column width.
-            # A single column stacks the entries; at double width they fit side by side.
-            wide = (_opts()["size"] or (7.0,))[0] >= 6.0
-            legend = fig.legend(handles, legend_labels, loc="outside lower center", frameon=False,
-                                title=legend_title,
-                                ncols=min(3, len(handles)) if wide else 1,
-                                handlelength=1.4, columnspacing=1.0)
-        else:
-            legend = ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), fontsize=8.2,
-                               frameon=False, title=legend_title,
-                               ncols=min(4, len(handles)), handlelength=1.6,
-                               columnspacing=1.6, borderaxespad=0)
-        for text in legend.get_texts():
-            text.set_color(ink if thesis else t["muted"])
-        if legend.get_title() is not None:
-            legend.get_title().set_color(ink if thesis else t["ink"])
+        # Inside the axes: at 2.8 in a legend below them eats a third of the height. Frameless,
+        # which is icdlplot's legend.frameon=False -- the placement is the user's choice, so it
+        # goes where the data is not, and "best" is matplotlib finding that spot itself.
+        legend = ax.legend(handles, legend_labels, loc=legend_loc or "best",
+                           title=legend_title, borderpad=0.4, labelspacing=0.3,
+                           handlelength=1.6)
+        # Constrained layout counts an in-axes legend as content and shrinks the axes to fit it,
+        # so a long legend at single-column width squeezes the plot into a third of the page. The
+        # legend sits *over* the axes and the data area stays full width -- which is the whole
+        # point of placing it inside. Its colours are the rcParams' (icdlplot sets
+        # legend.labelcolor), like every other piece of chrome.
+        legend.set_in_layout(False)
     return _emit(fig)
 
 
@@ -661,29 +660,23 @@ def goal_response(rows, theme="light", title=None):
 
     rows = sorted(rows)
     x = np.array([r[0] for r in rows])
-    fig, ax, t = _figure(theme, height=4.2)
-    colors = t["series"]
+    fig, ax = _figure(theme, height=4.2)
+    colors = thesis_colors()
 
-    ax.plot(x, [r[3] for r in rows], color=colors[0], linewidth=2.2, marker="o",
+    ax.plot(x, [r[3] for r in rows], color=colors[0], marker="o",
             markersize=5, label="rho_max (mean)", solid_capstyle="round")
-    ax.plot(x, [r[1] for r in rows], color=colors[1], linewidth=2.0, marker="s",
+    ax.plot(x, [r[1] for r in rows], color=colors[1], marker="s",
             markersize=4.5, label="roll rate", solid_capstyle="round")
-    ax.plot(x, [r[2] for r in rows], color=colors[2], linewidth=2.0, marker="^",
+    ax.plot(x, [r[2] for r in rows], color=colors[2], marker="^",
             markersize=4.5, label="side-lying rate", solid_capstyle="round")
 
-    ax.axvline(0.95, color=t["faint"], linewidth=1.0, linestyle=(0, (4, 3)))
-    ax.text(0.95, 1.005, " real goal", transform=ax.get_xaxis_transform(),
-            color=t["muted"], fontsize=8, va="bottom")
+    ax.axvline(0.95, color=ink("PALE"), linewidth=1.0, linestyle=(0, (4, 3)))
+    ax.text(0.95, 1.005, " real goal", transform=ax.get_xaxis_transform(), va="bottom")
 
-    ax.set_xlabel("desired_goal fed to the policy", color=t["muted"], fontsize=9)
-    ax.set_ylabel("score", color=t["muted"], fontsize=9)
-    ax.set_title(title or "Goal response", color=t["ink"], fontsize=11.5, loc="left",
-                 pad=14, fontweight="semibold")
-    ax.text(0, 1.02, "the environment keeps the real goal, so rho_max stays honest",
-            transform=ax.transAxes, color=t["muted"], fontsize=8.2, va="bottom", style="italic")
-    legend = ax.legend(loc="best", fontsize=8.2, frameon=False)
-    for text in legend.get_texts():
-        text.set_color(t["muted"])
+    ax.set_xlabel("desired_goal fed to the policy")
+    ax.set_ylabel("score")
+    ax.set_title(title or "Goal response", loc="center")
+    ax.legend(loc="best").set_in_layout(False)
     return _emit(fig)
 
 
@@ -704,33 +697,37 @@ def age_grid(grid, theme="light", ages=(1, 3, 6, 9), title=None):
     if np.all(np.isnan(matrix)):
         return _placeholder(theme, "no runs with both ages recorded in this selection")
 
-    fig, ax, t = _figure(theme, width=5.6, height=4.8)
+    fig, ax = _figure(theme, width=5.6, height=4.8)
+    # The grid is cells; icdlplot's horizontal rules across them would only be noise. Same line as
+    # results/plot_dcee_grid.py, which is the figure this one previews.
     ax.grid(False)
-    cmap = LinearSegmentedColormap.from_list("seq_blue", SEQ_LIGHT)
-    cmap.set_bad(t["grid"])
+    # 22.10.2026 icdlplot's age ramp, the two ends results/plot_dcee_grid.py interpolates between,
+    # instead of a blue sequential scale of this app's own.
+    ramp = age_colors()
+    cmap = LinearSegmentedColormap.from_list("mimo_age", [ramp.get(1, SLATE_FALLBACK),
+                                                          ramp.get(9, "#ff7f0e")])
+    cmap.set_bad(ink("SUNK"))
     image = ax.imshow(np.ma.masked_invalid(matrix), cmap=cmap, vmin=0, vmax=1, aspect="auto")
 
     for i in range(len(ages)):
         for j in range(len(ages)):
             if np.isnan(matrix[i, j]):
-                ax.text(j, i, "--", ha="center", va="center", color=t["muted"], fontsize=9)
+                ax.text(j, i, "--", ha="center", va="center", fontsize=9)
                 continue
             # Ink flips on the dark half of the ramp so the label stays legible on its cell.
-            ink = "#FFFFFF" if matrix[i, j] > 0.55 else "#0d366b"
-            ax.text(j, i, f"{matrix[i, j]:.2f}", ha="center", va="center", color=ink,
-                    fontsize=10, fontweight="semibold")
-            ax.text(j, i + 0.28, f"n={counts[i, j]}", ha="center", va="center", color=ink,
+            cell_ink = "#ffffff" if matrix[i, j] > 0.55 else ink("INK")
+            ax.text(j, i, f"{matrix[i, j]:.2f}", ha="center", va="center", color=cell_ink,
+                    fontsize=10)
+            ax.text(j, i + 0.28, f"n={counts[i, j]}", ha="center", va="center", color=cell_ink,
                     fontsize=7.5, alpha=0.85)
 
     ax.set_xticks(range(len(ages)), [f"{a} mo" for a in ages])
     ax.set_yticks(range(len(ages)), [f"{a} mo" for a in ages])
-    ax.set_xlabel("physiological age (actuation)", color=t["muted"], fontsize=9)
-    ax.set_ylabel("morphological age (body)", color=t["muted"], fontsize=9)
-    ax.set_title(title or "Best rho_max by embodiment", color=t["ink"], fontsize=11.5,
-                 loc="left", pad=14, fontweight="semibold")
+    ax.set_xlabel("physiological age (actuation)")
+    ax.set_ylabel("morphological age (body)")
+    ax.set_title(title or "Best rho_max by embodiment", loc="center")
     bar = fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
     bar.outline.set_visible(False)
-    bar.ax.tick_params(colors=t["muted"], labelsize=8)
     return _emit(fig)
 
 
@@ -764,7 +761,6 @@ def dcee_grid(sources, out_path, metric="successful", threshold=0.75, width=None
     in another process -- otherwise the app would show one style and the exported PDF another.
     """
     import subprocess
-    import json as _json
 
     if not sources:
         raise ValueError("no embodiment grid selected")
@@ -774,7 +770,7 @@ def dcee_grid(sources, out_path, metric="successful", threshold=0.75, width=None
             f"--out={out_path}", f"--metric={metric}", f"--threshold={threshold}",
             f"--width={width or size[0]:.3f}",
             f"--height={height or (size[0] if len(sources) == 1 else size[1]):.3f}",
-            f"--rcparams={_json.dumps({k: v for k, v in paper_rc().items()})}"]
+            f"--rcparams={rc_json()}"]
     if title:
         argv.append(f"--title={title}")
     if panel_titles is not None:

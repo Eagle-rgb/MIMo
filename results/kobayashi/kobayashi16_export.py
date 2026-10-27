@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import base64
 from io import BytesIO
 import argparse
-from kobayashi16 import SUPPORT_PATTERNS, MOVEMENT_PATTERNS
+from kobayashi16 import SUPPORT_PATTERNS, MOVEMENT_PATTERNS, MOVEMENT_PATTERNS_EXTENDED
 
 def pdf_report(df, out_name):
     # 20.08.2026 Imported here rather than at module level: weasyprint is only needed for
@@ -203,6 +203,18 @@ def export_npy(df: pd.DataFrame, support_out_name, movement_out_name):
 
     np.save(support_out_name, support_patterns)
     np.save(movement_out_name, movement_patterns)
+
+    # 22.10.2026 Reports written by kobayashi16.py since 19.10.2026 also carry the patterns with
+    # CL leading (B*, D*, E*, F*). Same normalisation as above, R excluded, in the order of
+    # MOVEMENT_PATTERNS_EXTENDED without R: A, B, C, D, E, F, B*, D*, E*, F*.
+    if 'Movement_Pattern_Ext' in df:
+        cnt_extended = df['Movement_Pattern_Ext'].value_counts()
+        extended_patterns = np.array([cnt_extended.get(p, 0) for p in MOVEMENT_PATTERNS_EXTENDED[:-1]],
+                                     dtype=float)
+        extended_patterns *= 100.0 / extended_patterns.sum()
+        extended_out_name = movement_out_name.replace('movement', 'movement_ext')
+        print(f"Exporting '{extended_out_name}'.")
+        np.save(extended_out_name, extended_patterns)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

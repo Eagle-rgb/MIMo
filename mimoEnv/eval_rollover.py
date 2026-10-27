@@ -210,6 +210,14 @@ def goal_label(config, goal):
     return f"{goal:.2f}"
 
 
+def delay_label(config):
+    """', sensory 3 / motor 0 steps delay' for a delayed run, '' otherwise (18.10.2026)."""
+    sensory, motor = config.get('sensory_delay') or 0, config.get('motor_delay') or 0
+    if not (sensory or motor):
+        return ""
+    return f", sensory {sensory} / motor {motor} steps delay"
+
+
 def floor_label(config):
     """How to describe the support surface in the printed header.
 
@@ -645,7 +653,8 @@ def evaluate_group(run_dirs, args, episodes, cache=None, ages=None, progress=Non
             embodiment = (f"  act {config.get('physio_age', 9)} / body {config.get('morph_age', 9)}"
                           if ages else "")
             print(f"[{offset + index}/{total}] {name}  ({os.path.basename(model_path)}, "
-                  f"{algorithm}, {start}, {episode_steps} steps{embodiment})", flush=True)
+                  f"{algorithm}, {start}, {episode_steps} steps{embodiment}{delay_label(config)})",
+                  flush=True)
             env = cache.get(config, start, goal)
             model = load_policy(model_path, algorithm, env)
             results = evaluate(model, env, episodes, policy_goal=args.policy_goal,
@@ -657,6 +666,10 @@ def evaluate_group(run_dirs, args, episodes, cache=None, ages=None, progress=Non
                        successful=bool(row['rolled'] > args.success_threshold))
             row.update(age_physio=config.get('physio_age', 9),
                        age_morph=config.get('morph_age', 9))
+            # 18.10.2026 Read off the env that was evaluated, not off the config, so the payload
+            # proves which delays the policy actually ran under.
+            row.update(sensory_delay=getattr(env, 'sensory_delay', 0),
+                       motor_delay=getattr(env, 'motor_delay', 0))
             rows.append(row)
     finally:
         if own_cache:
@@ -1338,7 +1351,10 @@ def main():
                'reward': 'sparse' if config.get('sparse_reward') else (
                    'pbrs' if config.get('pbrs') else 'distance'),
                'starting_position': start, 'goal': goal, 'episodes': episodes,
-               'episode_steps': episode_steps, 'rows': []}
+               'episode_steps': episode_steps, 'rows': [],
+               # 18.10.2026 Off the built env, like the group rows.
+               'sensory_delay': getattr(env, 'sensory_delay', 0),
+               'motor_delay': getattr(env, 'motor_delay', 0)}
 
     if args.policy_goal_sweep is not None:
         values = parse_sweep(args.policy_goal_sweep)

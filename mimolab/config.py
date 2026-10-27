@@ -62,13 +62,16 @@ class Settings:
         # the thesis figure, so they are an output, not scratch.
         self.eval_dir = self.state_dir / "evals"
         self.plot_dir = self.state_dir / "plots"
+        # Browser-playable copies of the rendered episodes. A cache over models/, like the index:
+        # deleting it costs a transcode, nothing else.
+        self.video_dir = self.state_dir / "videos"
         self.db_path = self.state_dir / "index.db"
         # The Settings dialog's rcParams overrides. A file, not a row in the index: the index is a
         # cache over models/ and is meant to be deletable, a style is not.
         self.rc_path = self.state_dir / "paper_rc.yml"
 
     def ensure_dirs(self):
-        for d in (self.state_dir, self.log_dir, self.plot_dir, self.eval_dir):
+        for d in (self.state_dir, self.log_dir, self.plot_dir, self.eval_dir, self.video_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def hosts(self, include_app_host=False):

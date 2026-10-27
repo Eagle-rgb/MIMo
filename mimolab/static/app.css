@@ -329,6 +329,21 @@ tr[data-posture="prone"] td.stripe i { background: var(--prone); }
 /* A non-default goal function is the experiment's whole point, so it does not read as muted. */
 .chip.goalfn { color: var(--supine); }
 .chip.muscle { color: var(--muscle); }
+/* Rendered episodes, side by side on a wide panel and stacked on a narrow one. */
+.videos { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .7rem; margin-top: .9rem; }
+.videoitem { margin: 0; }
+.videoitem video { width: 100%; border-radius: 3px; background: #000; display: block; }
+.videoitem figcaption { font-size: .66rem; color: var(--ink-faint); margin-top: .25rem; word-break: break-all; }
+
+/* Roll direction. Left and right are a pair, so they read as two inks of equal weight rather
+   than good/bad; 'faint' is a seed below the success line, whose direction is real but not a
+   laterality result. */
+.chip.side-left { color: var(--supine); }
+.chip.side-right { color: var(--prone); }
+.chip.side-mixed { color: var(--warn); }
+.chip.faint { opacity: .45; }
+td.side { white-space: nowrap; }
+
 .chip.solid { background: currentColor; border-color: currentColor; }
 .chip.solid span { color: var(--surface); }
 
