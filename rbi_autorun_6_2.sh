@@ -27,16 +27,16 @@ for i in $(seq 0 5); do
 		"--save_every=1000000" \
 		"--roll_over_starting_position=supine" \
 		"--algorithm=PPO" \
-		"--pen_factor=0.02" \
+		"--pen_factor=34" \
+		"--pen_metabolic" \
 		"--eval_every=25000" \
 		"--eval_episodes=20" \
 		"--roll_over_model_path_auto" \
 		"--save_model=${MODEL_NAME}_run_${i}" \
-		"--seatback_angle=18" \
-		"--base_angle=15" \
 		"--pbrs" \
 		"--morph_age=9" \
 		"--physio_age=9" \
+		"--motor_delay=5" \
 		"--pbrs_w=100" \
 		"--lr=0.0003" &
 done

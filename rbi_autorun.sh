@@ -36,15 +36,17 @@ for i in $(seq 0 $((NUMBER_OF_RUNS-1))); do
 		"--save_every=1000000" \
 		"--roll_over_starting_position=supine" \
 		"--algorithm=PPO" \
-		"--pen_metabolic" \
 		"--pen_factor=34" \
+		"--pen_metabolic" \
 		"--eval_every=25000" \
 		"--eval_episodes=20" \
 		"--roll_over_model_path_auto" \
 		"--save_model=${MODEL_NAME}_run_${i}" \
-		"--init_noise=17" \
-		"--init_seed=${i}" \
 		"--pbrs" \
+		"--morph_age=9" \
+		"--physio_age=9" \
+		"--motor_delay=1" \
+		"--sensory_delay=2" \
 		"--pbrs_w=100" \
 		"--lr=0.0003" &
 done

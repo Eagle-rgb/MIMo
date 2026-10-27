@@ -145,6 +145,9 @@ def env_kwargs(config, starting_position, goal):
         slope=config.get('slope') or 0.0,
         # 11.10.2026 Start noise in degrees. Absent before that date, where None is 0.01 rad.
         init_noise_deg=config.get('init_noise'),
+        # 27.10.2026 Arms along the trunk at reset. Absent before that date, where False is the
+        # spread-arm reset every run trained from.
+        arms_at_sides=config.get('arms_at_sides') or False,
         # 17.10.2026 Sensorimotor delays in env steps. Absent before that date, where 0 is what
         # every run trained with.
         sensory_delay=config.get('sensory_delay') or 0,
@@ -534,6 +537,7 @@ def resolve_run(model_path, args, ages=None):
                       or args.floor_solimp_width is not None
                       or slope_override is not None
                       or getattr(args, 'init_noise', None) is not None
+                      or getattr(args, 'arms_at_sides', None) is not None
                       or getattr(args, 'sensory_delay', None) is not None
                       or getattr(args, 'motor_delay', None) is not None
                       or getattr(args, 'seatback_angle', None) is not None
@@ -563,6 +567,10 @@ def resolve_run(model_path, args, ages=None):
     # with, a value scores the policy from more (or less) scattered start postures.
     if getattr(args, 'init_noise', None) is not None:
         config['init_noise'] = args.init_noise
+    # 27.10.2026 '--arms_at_sides' / '--no-arms_at_sides', same pattern: unset keeps the start
+    # pose the run trained from.
+    if getattr(args, 'arms_at_sides', None) is not None:
+        config['arms_at_sides'] = args.arms_at_sides
     # 17.10.2026 The delays, same pattern: unset keeps the delays the run trained with, a value
     # (0 included) scores the policy under another one.
     for key in ('sensory_delay', 'motor_delay'):
@@ -853,6 +861,8 @@ def _print_group(rows, skipped, summary, args, episodes):
         print(f"slope               : {args.slope:+g} deg, forced -- overrides each data.yml")
     if args.init_noise is not None:
         print(f"start noise         : +-{args.init_noise:g} deg, forced -- overrides each data.yml")
+    if args.arms_at_sides is not None:
+        print(f"arms at sides       : {args.arms_at_sides}, forced -- overrides each data.yml")
     for flag in ('sensory_delay', 'motor_delay'):
         if getattr(args, flag) is not None:
             print(f"{flag:<20}: {getattr(args, flag)} steps, forced -- overrides each data.yml")
@@ -1117,6 +1127,11 @@ def main():
                              "overriding the one in the run's data.yml (0.01 rad = 0.573 deg "
                              "for every run saved before 11.10.2026). Scores a policy from "
                              "more scattered start postures; the episode seeds stay the same.")
+    parser.add_argument('--arms_at_sides', default=None, action=argparse.BooleanOptionalAction,
+                        help="Start pose of the arms, overriding the run's data.yml: "
+                             "--arms_at_sides lays them straight along the trunk, "
+                             "--no-arms_at_sides is the spread-arm reset every run saved before "
+                             "27.10.2026 used. Unset keeps what the run trained from.")
     parser.add_argument('--sensory_delay', default=None, type=int,
                         help="Observation delay in env steps (10 ms), overriding the run's "
                              "data.yml (0 for every run saved before 17.10.2026). --sensory_delay=0 "

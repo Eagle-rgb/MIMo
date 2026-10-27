@@ -35,6 +35,7 @@ pdf
 csv
 *.mp4
 *.npz
+*.json
 
 results/intrinsic
 results/horizon

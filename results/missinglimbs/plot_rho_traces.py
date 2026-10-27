@@ -13,6 +13,8 @@ import sys
 
 import numpy as np
 
+from results import icdlplot
+
 sys.path.insert(0, os.path.expanduser('~/MIMo'))
 import matplotlib
 matplotlib.use('Agg')
@@ -72,7 +74,7 @@ GROUPS = [
 
 
 def main():
-    fig, (ax_t, ax_a) = plt.subplots(1, 2, figsize=(5.6, 2.8), constrained_layout=True)
+    fig, (ax_t, ax_a) = plt.subplots(1, 2, figsize=(5.6, 2.2), constrained_layout=True)
     for label, path, directions, colour, style in GROUPS:
         traces, dwells, steps = collect(path, directions)
         mean = traces.mean(axis=0)
@@ -87,16 +89,16 @@ def main():
               f'({dwells.mean(axis=0).max():.1f} steps)')
 
     ax_t.axhline(0.95, color='k', lw=0.8, ls=':')
-    ax_t.text(X_MAX, 0.955, r'goal $\rho = 0.95$', ha='right', va='bottom', fontsize=8)
+    ax_t.text(X_MAX, 0.955, r'goal $\tilde{\rho} = 0.95$', ha='right', va='bottom', fontsize=8)
     ax_t.set_xlim(0, X_MAX)
     ax_t.set_ylim(0, 1.02)
     ax_t.set_xlabel('Step')
-    ax_t.set_ylabel(r'Rotation $\rho$')
+    ax_t.set_ylabel(r'Rotation $\tilde{\rho}$')
     # The legend lives in the left panel: the right one has a peak in both upper corners.
     ax_t.legend(fontsize=7, loc='lower right', frameon=False)
 
     ax_a.axvline(90, color='k', lw=0.8, ls=':')
-    ax_a.text(92, 0.2, 'side lying', ha='left', va='bottom', fontsize=8)
+    ax_a.text(92, 0, 'side lying', ha='left', va='bottom', fontsize=8)
     ax_a.set_xlim(0, 170)
     ax_a.set_xlabel('Roll angle [deg]')
     ax_a.set_ylabel('Dwell time [steps / 10 deg]')

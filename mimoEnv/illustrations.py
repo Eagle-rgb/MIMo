@@ -722,6 +722,12 @@ An example is '251206_prone_linear_1e6_test'
                         help="Half-width in DEGREES of the uniform noise added to every joint "
                              "at reset. Unset is the historical +-0.01 rad (0.573 deg). Values "
                              "are clipped to the joint limits.")
+    # 27.10.2026 Arms straight along the trunk at reset.
+    parser.add_argument('--arms_at_sides', action='store_true',
+                        help="Start with both arms straight along the trunk, in both postures, "
+                             "instead of the ~44 deg spread the reset otherwise produces. The "
+                             "shoulder abduction is the smallest that keeps each arm 2 mm clear "
+                             "of the trunk, recomputed per morphological age.")
     # 17.10.2026 Sensorimotor delays, in env steps (10 ms each).
     parser.add_argument('--sensory_delay', default=0, type=int, required=False,
                         help="Delay of every observation in env steps (10 ms each). The policy "
@@ -1152,6 +1158,7 @@ An example is '251206_prone_linear_1e6_test'
             floor_solimp_width=args.floor_solimp_width,
             slope=args.slope,
             init_noise_deg=args.init_noise,
+            arms_at_sides=args.arms_at_sides,
             sensory_delay=args.sensory_delay,
             motor_delay=args.motor_delay,
             seatback_angle=args.seatback_angle,
@@ -1347,6 +1354,9 @@ An example is '251206_prone_linear_1e6_test'
         # every data.yml written before that date, where None is the historical 0.01 rad.
         # '--init_seed' is deliberately not stored -- it describes the invocation.
         'init_noise': args.init_noise,
+        # 27.10.2026 Likewise part of the start-state distribution. Absent from every data.yml
+        # written before that date, where False is the spread-arm reset they all used.
+        'arms_at_sides': args.arms_at_sides,
         # 17.10.2026 Experiment-defining: a delayed MIMo is a different agent, and a policy
         # trained with a delay and evaluated without one acts on information it never had.
         # Absent from every data.yml written before that date, where 0 is what they ran with.
@@ -1470,6 +1480,7 @@ An example is '251206_prone_linear_1e6_test'
             floor_solimp_width=args.floor_solimp_width,
             slope=args.slope,
             init_noise_deg=args.init_noise,
+            arms_at_sides=args.arms_at_sides,
             sensory_delay=args.sensory_delay,
             motor_delay=args.motor_delay,
             seatback_angle=args.seatback_angle,

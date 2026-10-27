@@ -383,6 +383,97 @@ GRAVITY_GOAL_BODIES = ("hip", "chest")
 # see 'get_minimal_z_coordinate' for the bug where it effectively was one.
 FLOOR_CLEARANCE = 0.001
 
+# 27.10.2026 '--arms_at_sides': MIMo starts with both arms straight along his trunk. Per arm the
+# root body, the abduction joint that is searched, and the joints held at 0 (shoulder in the
+# frontal plane, no rotation, elbow straight). The hand and finger joints keep their reset value.
+ARM_SIDE_JOINTS = {
+    'right_arm': ('right_upper_arm', 'robot:right_shoulder_ad_ab',
+                  ('robot:right_shoulder_horizontal', 'robot:right_shoulder_rotation',
+                   'robot:right_elbow')),
+    'left_arm': ('left_upper_arm', 'robot:left_shoulder_ad_ab',
+                 ('robot:left_shoulder_horizontal', 'robot:left_shoulder_rotation',
+                  'robot:left_elbow')),
+}
+
+# 27.10.2026 Gap left between each arm and the rest of MIMo in the '--arms_at_sides' pose. The
+# arms cannot simply be put at qpos 0, which *looks* like "along the trunk": there the upper arm
+# sits 7 mm inside 'ub2' (age 9), and the contact force throws both arms out to ~44 deg of
+# abduction within the 30 settle steps -- that kick is where the spread-arm reset pose of every
+# stored run comes from. 2 mm is about 1 deg at the shoulder, i.e. more than the default joint
+# noise of 0.57 deg can close.
+ARM_TRUNK_CLEARANCE = 0.002
+
+
+def arm_side_pose(model, clearance=ARM_TRUNK_CLEARANCE, step_deg=0.25, max_deg=60.0):
+    """ The joint positions that lay each arm straight along MIMo's trunk.
+
+    Every arm joint in 'ARM_SIDE_JOINTS' is set to 0 and the shoulder abduction is raised from 0
+    until no geom of that arm comes within 'clearance' of any other MIMo geom. The test is the
+    real collision pipeline -- so parent/child filtering and the scene's '<exclude>' apply exactly
+    as in the simulation -- with the arm geoms' margin temporarily raised to 'clearance' so that
+    near misses are reported too. The angle depends on the body, which is why this has to be
+    redone for every morphological age (see ':meth:`MIMoRollOverEnv.initialize`').
+
+    An arm that is not in the model ('--missing_limb_mode=cut') is skipped. A ghost arm has no
+    collisions and so gets an abduction of 0, which is harmless because it has no physics either.
+
+    Arguments:
+        model (mujoco.MjModel): The compiled model. Its 'geom_margin' is restored on return.
+        clearance (float): Minimum distance in metres between an arm and the rest of the body.
+        step_deg (float): Resolution of the search.
+        max_deg (float): Raises if no abduction up to this angle is collision-free.
+
+    Returns:
+        dict[int, float]: qpos address -> value in radians, for every joint that is set.
+    """
+    data = mujoco.MjData(model)
+    pose = {}
+    for root, abduction, straight in ARM_SIDE_JOINTS.values():
+        root_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, root)
+        if root_id < 0:
+            continue
+        # The arm's subtree: every body whose chain of parents reaches the upper arm.
+        arm_bodies = set()
+        for body in range(model.nbody):
+            b = body
+            while b > 0 and b != root_id:
+                b = model.body_parentid[b]
+            if b == root_id:
+                arm_bodies.add(body)
+        arm_geoms = np.flatnonzero(np.isin(model.geom_bodyid, list(arm_bodies)))
+
+        for name in straight:
+            pose[model.jnt_qposadr[model.joint(name).id]] = 0.0
+        adr = model.jnt_qposadr[model.joint(abduction).id]
+
+        saved_margin = model.geom_margin[arm_geoms].copy()
+        model.geom_margin[arm_geoms] = clearance
+        try:
+            for angle in np.arange(0.0, max_deg + step_deg / 2, step_deg):
+                data.qpos[:] = model.qpos0
+                for a, value in pose.items():
+                    data.qpos[a] = value
+                data.qpos[adr] = np.deg2rad(angle)
+                mujoco.mj_fwdPosition(model, data)
+                touching = False
+                for contact in data.contact[:data.ncon]:
+                    g1, g2 = contact.geom1, contact.geom2
+                    if g2 in arm_geoms:
+                        g1, g2 = g2, g1
+                    if (g1 in arm_geoms and g2 not in arm_geoms
+                            and model.geom_bodyid[g2] != 0 and contact.dist < clearance):
+                        touching = True
+                        break
+                if not touching:
+                    break
+            else:
+                raise RuntimeError(f"No abduction of '{abduction}' up to {max_deg} deg keeps the "
+                                   f"arm {clearance * 1000:g} mm clear of the trunk.")
+        finally:
+            model.geom_margin[arm_geoms] = saved_margin
+        pose[adr] = np.deg2rad(angle)
+    return pose
+
 
 def rotate_by_angular_velocity(v, omega, dt):
     """ Rotate 'v' by '-omega * dt' (Rodrigues), keeping it a unit vector.
@@ -557,6 +648,10 @@ class MIMoRollOverEnv(MIMoEnv):
                  # DEGREES. None is the historical +-0.01 rad (0.573 deg) that every stored run
                  # used, bit-identical. See 'put_in_starting_position'.
                  init_noise_deg=None,
+                 # 27.10.2026 Start with both arms straight along the trunk, in both postures,
+                 # instead of the ~44 deg spread the reset has always produced (see
+                 # 'ARM_TRUNK_CLEARANCE'). False is bit-identical to every stored run.
+                 arms_at_sides=False,
                  # The pooling function for the cos goal.
                  cos_goal_pool='mean',
                  # 05.09.2026 Range of the muscle model's action space. 'symmetric' commands each
@@ -721,6 +816,9 @@ class MIMoRollOverEnv(MIMoEnv):
         self.floor_solimp_width=floor_solimp_width
         self.slope=float(slope)
         self.init_noise_deg=init_noise_deg
+        self.arms_at_sides=arms_at_sides
+        # qpos address -> value of the arms-at-sides pose, (re)computed in 'initialize()'.
+        self._arm_side_qpos = None
 
         # 'gravity' goal function: the reference posture vectors recorded at the end of the
         # constructor, and a flag saying whether they exist yet -- 'sample_goal' runs before they
@@ -885,6 +983,11 @@ class MIMoRollOverEnv(MIMoEnv):
         # will run on.
         self._apply_floor_properties()
         self._apply_slope()
+
+        # 27.10.2026 Per model, because the clearance angle depends on the morphological age.
+        # Here, before the ghost patch below, so a ghost arm lies where the intact one would.
+        if self.arms_at_sides:
+            self._arm_side_qpos = arm_side_pose(self.model)
 
         if self.goal_function == 'gravity':
             self._vestibular_site_id = self.model.site('vestibular').id
@@ -1556,6 +1659,12 @@ class MIMoRollOverEnv(MIMoEnv):
 
         # qpos[0:3] describe the location of MIMo, qPos[3:7] describe the quaternion
         # rotation.
+
+        # 27.10.2026 '--arms_at_sides'. Before the noise, which is then added on top as for
+        # every other joint.
+        if self._arm_side_qpos is not None:
+            for adr, value in self._arm_side_qpos.items():
+                qpos[adr] = value
 
         # DISS. Fix initial randomization or sample random initial offset.
         if self.deterministic_initial_state_sampling is not None:
