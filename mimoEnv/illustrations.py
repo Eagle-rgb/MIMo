@@ -855,11 +855,10 @@ An example is '251206_prone_linear_1e6_test'
                         choices=['growth', 'inverse', 'stochastic', 'none'],
                         default='none',
                         help="Morphological Growth Curriculum-Strategy: growth=1M->9M, " \
-                            "inverse=9M->1M, stochastic=random, none=Baseline")
-    parser.add_argument('--mgc_stochastic_interval', type=int,
-                        default=20_000,
-                        help="Steps between embodiment change in the " \
-                        "stochastic mgc (default: 20000)")
+                            "inverse=9M->1M, stochastic=a random age of the ladder per rung " \
+                            "(--mgc_stages rungs, drawn from --mgc_seed), none=Baseline")
+    # 30.10.2026 '--mgc_stochastic_interval' (default 20000) is gone: '--mgc=stochastic' now
+    # draws one age per rung of the same ladder, so '--mgc_stages' sets how often it changes.
     # 08.09.2026 The ladder used to be fixed at [1, 3, 6, 9] because those were the ages with a
     # pre-generated scene. MIMo is now grown in memory, so it can be as fine as wanted.
     parser.add_argument('--mgc_stages', type=int, default=None,
@@ -886,7 +885,8 @@ An example is '251206_prone_linear_1e6_test'
                              "the even ladder. Reference: Lampl et al. (1992) saltation amplitude, "
                              "0.95 +- 0.30 cm, i.e. 0.32.")
     parser.add_argument('--mgc_seed', type=int, default=0,
-                        help="Seed for --mgc_interval_cv/--mgc_jump_cv. The two draw from "
+                        help="Seed for --mgc_interval_cv/--mgc_jump_cv and for the ages "
+                             "--mgc=stochastic draws. The three draw from "
                              "independent streams, so changing one CV leaves the other's "
                              "realisation unchanged. Give each run of a sweep its own (e.g. the "
                              "run index) unless every seed is meant to share one growth pattern.")

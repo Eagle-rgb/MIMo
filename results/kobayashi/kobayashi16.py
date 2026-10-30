@@ -8,7 +8,8 @@ the four wrists/ankles in mm, sampled every 10 ms) and, per episode:
    the roll is in +y,
 2. low-passes every marker at 6 Hz (4th-order Butterworth, zero phase), as in the paper,
 3. fits a sigmoid to each min-max normalised displacement (fractional logit, 'glmfit_logit');
-   T is the time of the sigmoid's midpoint and V its maximal slope,
+   T is the time of the sigmoid's midpoint and V its maximal slope; an episode whose TR fit has
+   R^2 < 0.6 is dropped, and so is one where a moving limb's fit has R^2 <= 0.6 (--min_limb_r2),
 4. classifies IA/IL as stationary or moving by their net displacement per time in a window
    around T_TR (support pattern, Fig. 5) and the timing of every moving limb against T_TR
    (movement pattern, Table 1, plus the CL-leading variants B*, D*, E*, F*).
@@ -43,6 +44,10 @@ MOVEMENT_PATTERNS_EXTENDED = [
 # Episodes with this many samples or fewer before side lying are skipped. filtfilt with a
 # 4th-order filter needs more than 3 * 5 = 15 samples to pad; at 10 ms this is 0.26 s.
 MIN_SAMPLES = 26
+# 29.10.2026 Kobayashi's exclusion of a moving limb whose sigmoid fit has R^2 <= 0.6, now the
+# default everywhere (was opt-in on 28.10.2026). It drops about half of MIMo's rolls, almost all
+# through a U-shaped IA; see 'analysis_kobayashi'.
+MIN_LIMB_R2 = 0.6
 
 def is_roll_to_left(data):
     """ Returns 'True' if the data shows a roll to the left side. Else,
@@ -209,16 +214,28 @@ def get_timing_moving_limb(T_TR, T_Limb, Th):
     else:
         return 'synchronous'
 
-def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0):
+def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_limb_r2=MIN_LIMB_R2):
     """ Kobayashi 2016 analysis of one filtered episode (index: time in ms, columns TR, IA, IL,
     CA, CL in mm, roll in +y). The defaults are the paper's infant values; MIMo's come from the
-    command line. Returns a dict, or None if the torso fit is rejected.
+    command line. Returns a dict, or None if the torso fit is rejected -- or, with
+    'min_limb_r2' not None, if the fit of a moving limb is (see 5.).
 
     1. Fits a sigmoid to TR and rejects the episode if R^2 < 0.6.
     2. Fits CA and CL, which Kobayashi always treats as moving: T_CA, T_CL, V_CA, V_CL.
     3. Classifies IA and IL as stationary if their net displacement in T_TR +- T_H, divided by
        the window length, is at most 'thresh' mm/s, and fits the moving ones (T, V, direction from the sign of V).
     4. Labels every moving limb leading/synchronous/following against T_TR with Th = T_H.
+    5. Records R^2 of every moving limb's fit (R2_<limb>, NaN for a stationary IA/IL) and, if
+       'min_limb_r2' is given, rejects the episode when one of them is at most that value.
+
+    28.10.2026 Step 5 is Kobayashi's ("Identification of movement patterns in rolling":
+    "Displacement of each moving limb ... fitted to a sigmoid curve ... If the R-squared value
+    between raw curve and sigmoid one was no more than 0.6, the data were excluded"). It was
+    missing: only TR was checked, so a limb whose displacement is no sigmoid at all still got a
+    T and a timing label. On age 9 model 1, IA moves backward and then forward (U-shaped), its
+    fit has R^2 0.00-0.03 and T_IA lands anywhere between -156 and +341 ms, which split one
+    near-identical movement into R and E*. 29.10.2026 On by default; min_limb_r2=None turns it off
+    and reproduces the reports written before.
     """
     # Get the torso speeds, normalize them to [0, 1] and fit to a sigmoid using log. regression.
     torso = df_filtered['TR']
@@ -232,8 +249,10 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0):
         return None
     
     # Calculate T_CA and T_CL.
-    T_CA, V_CA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CA')
-    T_CL, V_CL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CL')
+    T_CA, V_CA, fit_CA = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CA')
+    T_CL, V_CL, fit_CL = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'CL')
+    r2_limbs = {'IA': np.nan, 'IL': np.nan,
+                'CA': r2_score(df_filtered['CA'], fit_CA), 'CL': r2_score(df_filtered['CL'], fit_CL)}
 
     # Pattern Classification.
     # Copy so we can use it later to fit nonstationary ipsilateral limb displacement to sigmoid.
@@ -261,11 +280,20 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0):
     direction_il = 'stationary'
     direction_ia = 'stationary'
     if not stationary_ia:
-        T_IA, V_IA, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IA')
+        T_IA, V_IA, fit_IA = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IA')
         direction_ia = 'forward' if V_IA > 0 else 'backward'
+        r2_limbs['IA'] = r2_score(df_filtered['IA'], fit_IA)
     if not stationary_il:
-        T_IL, V_IL, _ = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IL')
+        T_IL, V_IL, fit_IL = get_time_and_velocity_maximum_sigmoid_velocity(df_filtered, 'IL')
         direction_il = 'forward' if V_IL > 0 else 'backward'
+        r2_limbs['IL'] = r2_score(df_filtered['IL'], fit_IL)
+
+    if min_limb_r2 is not None:
+        # "no more than 0.6" excludes, so <=; NaN (stationary) compares False and passes.
+        failed = [limb for limb, v in r2_limbs.items() if v <= min_limb_r2]
+        if failed:
+            print("Too low limb R-squared value: " + ', '.join(f"{l} {r2_limbs[l]:.2f}" for l in failed))
+            return None
 
     # Calculate timing of moving limbs (leading, synchronous, following)
     Timing_CA = get_timing_moving_limb(T_TR, T_CA, Th=T_H)
@@ -297,6 +325,8 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0):
         'Timing_CA': Timing_CA,
         'Timing_CL': Timing_CL,
         'T_H': T_H,
+        'R2_TR': r2,
+        **{f'R2_{limb}': v for limb, v in r2_limbs.items()},
     }
 
     return entry_stats
@@ -383,6 +413,12 @@ if __name__ == '__main__':
                         help="Half-width (ms) of the window around T_TR for the stationary test, "
                              "and Th for leading/synchronous/following. Default 83 = Kobayashi's "
                              "250 ms with time compressed 3x.")
+    # 28.10.2026 Kobayashi's R^2 check for the moving limbs, see 'analysis_kobayashi'.
+    # 29.10.2026 On by default; 'none' turns it off and reproduces the reports written before.
+    parser.add_argument('--min_limb_r2', type=lambda v: None if v.lower() == 'none' else float(v),
+                        default=MIN_LIMB_R2,
+                        help="Exclude an episode if the sigmoid fit of a moving limb has R^2 <= this. "
+                             "Default 0.6, Kobayashi's; 'none' checks only the trunk.")
     parser.add_argument('--save_full_report', type=str, required=False,
                         help="Saves the full pattern report under this .csv name.")
     parser.add_argument('--save_velocities_npy', type=str, required=False,
@@ -431,7 +467,8 @@ if __name__ == '__main__':
             fs = 1000.0 / dt_ms[0]
             df_episode = df_episode.apply(lambda s: smooth_x_butterworth(s.values, fs=fs))
 
-            entry_stats = analysis_kobayashi(df_episode, thresh=args.thresh, T_H=args.range)
+            entry_stats = analysis_kobayashi(df_episode, thresh=args.thresh, T_H=args.range,
+                                             min_limb_r2=args.min_limb_r2)
 
             if entry_stats is None:
                 continue

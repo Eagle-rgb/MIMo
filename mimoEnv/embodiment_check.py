@@ -271,7 +271,7 @@ def test_age_curriculum_ladder():
     except ValueError:
         check("a one-stage ladder raises", True)
 
-    common = dict(mgc_stochastic_interval=20_000)
+    common = dict()
     default = make_curriculum_callback(argparse.Namespace(mgc='growth', mgc_stages=None, **common))
     check("the default curriculum is exactly the old behaviour",
           default.ages == list(AGES) and default.phase_steps == 250_000,
@@ -286,6 +286,22 @@ def test_age_curriculum_ladder():
     check("the inverse curriculum walks the same ladder backwards",
           inverse._get_age_for_step(0) == staged._get_age_for_step(10 ** 9),
           f"{inverse._get_age_for_step(0):g} vs {staged._get_age_for_step(10 ** 9):g}")
+
+    # 30.10.2026 '--mgc=stochastic' draws one age per rung of the same ladder from '--mgc_seed'
+    # ('--mgc_stochastic_interval' is gone).
+    def stochastic(seed):
+        return make_curriculum_callback(argparse.Namespace(mgc='stochastic', mgc_stages=30,
+                                                           mgc_seed=seed, **common))
+    shuffled = stochastic(0)
+    check("the stochastic curriculum keeps the growth ladder's rungs",
+          shuffled.rung_starts == staged.rung_starts and shuffled.phase_steps == staged.phase_steps,
+          f"{len(shuffled.sequence)} rungs of {shuffled.phase_steps:,} steps")
+    check("... and draws every age from that ladder",
+          set(shuffled.sequence) <= set(staged.ages) and len(set(shuffled.sequence)) > 1,
+          f"{len(set(shuffled.sequence))} distinct of {len(staged.ages)}")
+    check("... the same per seed and different across seeds",
+          stochastic(0).sequence == shuffled.sequence and stochastic(1).sequence != shuffled.sequence)
+    check("... and it is planned, so mgc.yml records it", shuffled.planned() is not None)
 
     # 20.10.2026 '--mgc_start_day' / '--mgc_end_day'.
     from mimoEnv.envs.morphological_curriculum import DAYS_PER_MONTH
@@ -369,13 +385,12 @@ def test_age_curriculum_variance():
     for mode in ("stochastic", "none"):
         try:
             make_curriculum_callback(argparse.Namespace(mgc=mode, mgc_stages=None,
-                                                        mgc_stochastic_interval=20_000,
                                                         mgc_jump_cv=0.3))
             check(f"a CV with --mgc={mode} raises instead of doing nothing", False, "it did not")
         except ValueError:
             check(f"a CV with --mgc={mode} raises instead of doing nothing", True)
 
-    flags = dict(mgc_stages=20, train_for=1_000_000, mgc_stochastic_interval=20_000,
+    flags = dict(mgc_stages=20, train_for=1_000_000,
                  mgc_interval_cv=0.55, mgc_jump_cv=0.32, mgc_seed=3)
     with tempfile.TemporaryDirectory() as tmp:
         cb = make_curriculum_callback(argparse.Namespace(mgc="growth", **flags), save_dir=tmp)

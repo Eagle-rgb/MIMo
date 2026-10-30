@@ -102,8 +102,9 @@ def save(fig, out_dir, name):
 
 # ---------------------------------------------------------------- analysis, as in kobayashi16.py
 
-def analyse(path, age, thresh, th):
-    """ Every episode of one collected CSV, through the functions of kobayashi16.py. """
+def analyse(path, age, thresh, th, min_limb_r2=k.MIN_LIMB_R2):
+    """ Every episode of one collected CSV, through the functions of kobayashi16.py. An episode
+    analysis_kobayashi rejects (trunk fit, or with 'min_limb_r2' a moving limb's) has stats None. """
     out = []
     df = pd.read_csv(path, index_col=['Run', 'Episode', 'Time'])
     for (run, ep), d in df.groupby(['Run', 'Episode']):
@@ -121,7 +122,7 @@ def analyse(path, age, thresh, th):
             rec, (b0, b1), (lo, hi) = k.fit_normalized_to_sigmoid(f[limb].copy())
             e['fit'][limb] = dict(b0=b0, b1=b1, lo=lo, hi=hi, r2=r2_score(f[limb], rec), T=-b0 / b1,
                                   V=k.calculate_max_sigmoid_velocity(b1))
-        stats = k.analysis_kobayashi(f.copy(), thresh=thresh, T_H=th)
+        stats = k.analysis_kobayashi(f.copy(), thresh=thresh, T_H=th, min_limb_r2=min_limb_r2)
         e['stats'] = stats
         if stats is not None:
             stats['Support_Pattern'] = k.classify_support(stats)
@@ -622,15 +623,19 @@ if __name__ == '__main__':
                         help="Where kobayashi16_render.py wrote roll_strip.png/.json.")
     parser.add_argument('--example', default='9,16,8', help="age,run,episode of the pipeline example.")
     parser.add_argument('--width', type=float, default=5.6, help="Figure width in inches.")
-    # 24.10.2026 Kobayashi's own parameters by default. The paper used 300 mm/s and 83 ms
-    # (Kobayashi's, scaled to MIMo's 3x faster roll; see kobayashi16.py); pass those to redraw it.
-    parser.add_argument('--thresh', type=float, default=100.0, help="Stationary threshold [mm/s].")
-    parser.add_argument('--range', type=float, default=250.0, help="Th, half-width of the window around T_TR [ms].")
+    # 24.10.2026 Kobayashi's own parameters (100 mm/s, 250 ms) were the default here.
+    # 29.10.2026 Back to 300 mm/s and 83 ms (Kobayashi's, scaled to MIMo's 3x faster roll), the
+    # defaults of kobayashi16.py and kobayashi16_boundary.py; pass 100/250 for Kobayashi's own.
+    parser.add_argument('--thresh', type=float, default=300.0, help="Stationary threshold [mm/s].")
+    parser.add_argument('--range', type=float, default=83.0, help="Th, half-width of the window around T_TR [ms].")
+    # 29.10.2026 Kobayashi's limb R^2 check, on by default like in kobayashi16.py.
+    parser.add_argument('--min_limb_r2', type=lambda v: None if v.lower() == 'none' else float(v),
+                        default=k.MIN_LIMB_R2, help="R^2 <= this on a moving limb excludes the episode; 'none' = off.")
     args = parser.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     setup_style()
 
-    data = {age: analyse(path, age, args.thresh, args.range) for age, path in DEFAULT_SOURCES.items()}
+    data = {age: analyse(path, age, args.thresh, args.range, args.min_limb_r2) for age, path in DEFAULT_SOURCES.items()}
     age, run, ep = (int(v) for v in args.example.split(','))
     example = next(e for e in data[age] if e['run'] == run and e['ep'] == ep)
 

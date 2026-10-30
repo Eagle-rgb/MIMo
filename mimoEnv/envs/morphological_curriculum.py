@@ -1,5 +1,4 @@
 import os
-import random
 
 import numpy as np
 import yaml
@@ -55,7 +54,8 @@ what the curriculum *did*:
   than leaving it to be inferred.
 
 Rewritten atomically after every swap, so a run that dies mid-training still says how far its
-body had grown. Unscheduled curricula ('stochastic') write ``planned: null`` and no rungs.
+body had grown. Every curriculum has a planned ladder since 30.10.2026, 'stochastic' included;
+``planned: null`` is left for a curriculum without one.
 """
 
 LAMPL_INTERVAL_CV = 6.5 / 11.9
@@ -292,6 +292,7 @@ class _ScheduledCurriculum(_MorphologicalCurriculumBase):
                  record_meta=None, start=None, end=None):
         super().__init__(phase_steps=phase_steps, stages=stages, verbose=verbose,
                          record_path=record_path, record_meta=record_meta, start=start, end=end)
+        self.seed = seed
         # 'phase_steps * n' rather than the raw budget, so the mean rung is 'phase_steps' exactly
         # and the periodic case is the old integer arithmetic.
         self.rung_starts, self.ages = growth_schedule(
@@ -326,19 +327,23 @@ class InverseMorphologicalCurriculum(_ScheduledCurriculum):
         return list(ages)[::-1]
 
 
-class StochasticAgeCurriculum(_MorphologicalCurriculumBase):
-    """ Sets a uniform random age out of the ladder each `interval` steps. """
+class StochasticAgeCurriculum(_ScheduledCurriculum):
+    """ A uniform random age out of the ladder for each of its rungs, drawn from '--mgc_seed'.
 
-    def __init__(self, interval: int = 20_000, stages=None, verbose: int = 1, record_path=None,
-                 record_meta=None, start=None, end=None):
-        super().__init__(phase_steps=interval, stages=stages, verbose=verbose,
-                         record_path=record_path, record_meta=record_meta, start=start, end=end)
-        self._next_age: float = self.ages[0]
+    30.10.2026 This used to redraw every '--mgc_stochastic_interval' steps (default 20 000), with
+    'random.choice' on the unseeded global generator, and the redraw fired only when
+    'step % interval == 0' fell on an episode boundary -- which almost never happens, so between
+    the redraws at the start of each '--save_every' chunk MIMo mostly kept the age he had. Now it
+    is the growth ladder's schedule with the order shuffled: as many rungs as '--mgc_stages', each
+    'train_for / n' steps long, so the flag that sets the growth curriculum's resolution sets this
+    one's too, and the draw is written into 'mgc.yml' like any other ladder. Draws are with
+    replacement; two equal neighbours are one longer rung.
+    """
 
-    def _get_age_for_step(self, step: int) -> float:
-        if step % self.phase_steps == 0:
-            self._next_age = random.choice(self.ages)
-        return self._next_age
+    def _order(self, ages):
+        # The third child of the seed, so the draw is independent of growth_schedule's two.
+        rng = np.random.default_rng(np.random.SeedSequence(self.seed).spawn(3)[2])
+        return [float(age) for age in rng.choice(ages, size=len(ages))]
 
 
 def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBase | None:
@@ -409,9 +414,7 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
                                               record_path=record_path, record_meta=meta,
                                               start=start, end=end)
     elif args.mgc == "stochastic":
-        interval = args.mgc_stochastic_interval
-        meta.update(phase_steps=int(interval), mgc_stochastic_interval=int(interval))
-        return StochasticAgeCurriculum(interval=interval, stages=stages,
+        return StochasticAgeCurriculum(phase_steps=phase_steps, stages=stages, seed=seed,
                                        record_path=record_path, record_meta=meta,
                                        start=start, end=end)
     return None  # Baseline: no Callback

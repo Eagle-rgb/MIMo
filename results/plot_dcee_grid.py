@@ -94,8 +94,11 @@ def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, tit
                 ax.add_patch(plt.Rectangle((j, i), CELL, CELL, facecolor='none',
                                            edgecolor=COLORS[1], linewidth=0.6, linestyle=':'))
                 continue
+
+            _cell_value = cell_value(rates, metric, threshold)
             ax.add_patch(plt.Rectangle((j, i), CELL, CELL,
-                                       color=cmap(cell_value(rates, metric, threshold))))
+                                       color=cmap(_cell_value)))
+            # print(f"Source: {int(source[0])}, Physio: {age_physio}, Morph: {age_morph}: {_cell_value*100.0}%")
     # The embodiment the policy was trained on: every other cell is read against it, and on a
     # single panel nothing else says where on the grid the run came from.
     #if source in [(p, m) for p in ages for m in ages]:

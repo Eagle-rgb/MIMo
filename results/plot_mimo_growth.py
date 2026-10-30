@@ -97,7 +97,7 @@ def ladder_from_flags(stages, start_day, end_day, interval_cv=0.0, jump_cv=0.0, 
     Built by the real callback, so the plot cannot drift from what training does.
     """
     args = types.SimpleNamespace(mgc="growth", mgc_stages=stages, train_for=train_for,
-                                 mgc_stochastic_interval=20_000, mgc_interval_cv=interval_cv,
+                                 mgc_interval_cv=interval_cv,
                                  mgc_jump_cv=jump_cv, mgc_seed=seed, mgc_start_day=start_day,
                                  mgc_end_day=end_day)
     cb = make_curriculum_callback(args)

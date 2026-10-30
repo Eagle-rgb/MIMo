@@ -348,7 +348,7 @@ It is driven by the morphological growth curriculum (`--mgc`,
 |---|---|
 | `growth` | youngest → oldest, 1M → 3M → 6M → 9M by default, 250 000 steps per phase |
 | `inverse` | oldest → youngest, same ladder reversed, same phase length |
-| `stochastic` | uniform random age from the ladder every `--mgc_stochastic_interval` steps (default 20 000) |
+| `stochastic` | same rungs as `growth` (`--mgc_stages`, same phase length), each at a uniform random age of the ladder drawn from `--mgc_seed`. Until 30.10.2026 a redraw every `--mgc_stochastic_interval` steps, which only fired when that multiple fell on an episode boundary |
 | `none` | no callback at all (baseline) |
 
 All three call `set_embodiment(age, age)` — morphological and physiological age are always swapped
@@ -1274,9 +1274,8 @@ Not stored, but arguably should be — treat these as gaps rather than decisions
   normally surfaces as a space-mismatch error rather than a wrong number — but you have to know to
   re-pass `--proprio_config` by hand. The legacy `proprio_only_qpos` shim still works; the
   `no_proprio` one does not (§8).
-- **`--mgc_stochastic_interval`.** Not stored, so a stochastic curriculum reloads at the default
-  20 000 steps. `--mgc` and `--mgc_stages` **are** stored, as of 08.09.2026 — a curriculum defines
-  the run. `morph_age`/`physio_age` still record only the values the env was *constructed* with,
+- **`--mgc` and `--mgc_stages` are stored**, as of 08.09.2026 — a curriculum defines the run.
+  (`--mgc_stochastic_interval`, which was not, was removed on 30.10.2026.) `morph_age`/`physio_age` still record only the values the env was *constructed* with,
   so for a curriculum run they say where it started, not where it ended.
 
 `train_for` is stored as `num_train` and is deliberately not read back into `--train_for`.
@@ -1415,7 +1414,6 @@ purpose. "yaml" marks the flags that round-trip through `data.yml` (§7).
 | `--isr` | flag | ✓ | Initial State Randomization, off at 75 % of training |
 | `--mgc` | choice `growth\|inverse\|stochastic\|none`, default `none` | ✓ | morphological growth curriculum (§2.7) |
 | `--mgc_stages` | int, `None` | ✓ | ages in the ladder; unset = `[1,3,6,9]` at 250k each. A value divides the same 1M budget (§2.7) |
-| `--mgc_stochastic_interval` | int, `20000` | — | only for `--mgc=stochastic` |
 | `--keep_textures` | flag | — | keep MIMo's 1.02 GB of textures during training. Off by default and forced on whenever something renders (§2.1) |
 
 ### Observation
