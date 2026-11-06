@@ -17,7 +17,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTe
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import db, evals, indexer, plots, queries, tb
+from . import db, evals, indexer, plots, queries, rename as renamer, tb
 from .config import AGES, SETTINGS
 
 HERE = Path(__file__).parent
@@ -631,6 +631,31 @@ def plot_goal_response(request: Request, run: str, checkpoint: str,
 # ---------------------------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------------------------
+
+@app.get("/api/rename/plan")
+def api_rename_plan(posture: str = Query(...), name: str = Query(...), new_name: str = Query(...),
+                    date: str = Query("")):
+    """What a rename would touch, without touching it. The Rename panel's preview."""
+    try:
+        return JSONResponse(renamer.plan(date or None, posture, name, new_name))
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/rename")
+def api_rename(posture: str = Form(...), name: str = Form(...), new_name: str = Form(...),
+               date: str = Form("")):
+    """Rename every seed of one experiment, and everything the index says about them.
+
+    An experiment at a time, never a single seed: the name is what groups seeds, so renaming one
+    would split it off into an experiment of its own. See mimolab/rename.py.
+    """
+    try:
+        report = renamer.rename(date or None, posture, name, new_name)
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+    return JSONResponse(report)
+
 
 @app.post("/api/reindex")
 def api_reindex(force: int = Query(0)):

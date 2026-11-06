@@ -401,5 +401,39 @@
     </dl>
   </div>
 
+  <div class="panel">
+    <h2>Rename</h2>
+    <p class="sub">Renames the model name of all {{ exp.n_seeds }} seed{{ '' if exp.n_seeds == 1 else 's' }}
+      &mdash; the run directories under <code>models/</code> and every reference the index holds to
+      them: the curves, the stored evaluations, the <code>--group</code> path of the payloads in
+      <code>.mimolab/evals/</code>. An experiment at a time, never one seed: the name is what groups
+      seeds, so renaming one would split it off as an experiment of its own.
+      <code>data.yml</code> is not touched &mdash; it records the hyperparameters, and the name is
+      not one of them.</p>
+
+    <form class="form" data-rename-form>
+      <input type="hidden" name="posture" value="{{ exp.posture }}">
+      <input type="hidden" name="name" value="{{ exp.model_name }}">
+      <input type="hidden" name="date" value="{{ exp.date or '' }}">
+      <div class="fieldrow">
+        <div class="field" style="flex:2">
+          <label for="newname">New model name</label>
+          <input id="newname" type="text" name="new_name" value="{{ exp.model_name }}"
+                 spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <p class="hint mono" data-rename-preview>{{ exp.date }}_{{ exp.posture }}_{{ exp.model_name }}_run_0</p>
+      <div>
+        <button class="btn sm" type="submit" disabled>Rename</button>
+        <span class="mono" style="font-size:.7rem;color:var(--ink-faint)" data-rename-msg></span>
+      </div>
+      <p class="hint">Refused while an evaluation of these seeds is in the queue, and refused for a
+        name a run directory cannot carry back into the index &mdash; a space, a slash, or a
+        <code>_run_&lt;i&gt;</code> tail, which would read as a seed index. The logs under
+        <code>.mimolab/logs/</code> keep the old paths on purpose: they record commands that really
+        ran.</p>
+    </form>
+  </div>
+
 </main>
 {% endblock %}

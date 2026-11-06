@@ -14,8 +14,10 @@ the four wrists/ankles in mm, sampled every 10 ms) and, per episode:
    around T_TR (support pattern, Fig. 5) and the timing of every moving limb against T_TR
    (movement pattern, Table 1, plus the CL-leading variants B*, D*, E*, F*).
 
-The paper's thresholds (100 mm/s in a +-250 ms window, Th = 250 ms) are for infants. MIMo rolls
-faster, so --range and --thresh scale them; see their help text.
+The paper's thresholds (100 mm/s in a +-250 ms window, Th = 250 ms) are for infants.
+03.11.2026 The stationary test uses them as they are (--thresh 100, --range 250); the synchronous
+band Th is its own parameter (--th), set by Kobayashi's own rule (10 % of the maximum dT of the
+moving limbs) on MIMo's data, see DEFAULT_TH.
 """
 import argparse
 import numpy as np
@@ -48,6 +50,19 @@ MIN_SAMPLES = 26
 # default everywhere (was opt-in on 28.10.2026). It drops about half of MIMo's rolls, almost all
 # through a U-shaped IA; see 'analysis_kobayashi'.
 MIN_LIMB_R2 = 0.6
+# 03.11.2026 Th, the half-width of the synchronous band for the timing of the moving limbs, is
+# now its own parameter instead of T_H (the stationary window). Kobayashi: "Th was set such that
+# Th was approximately 10 % of the value of the maximum dT of the moving limbs" -- he got 0.25 s.
+# The same rule on MIMo at Kobayashi's own window and threshold (T_H 250 ms, 100 mm/s, limb R^2
+# check on), max |dT| over the moving limbs of the analysed episodes:
+#   1 m.o. 263 ms (CA), 3 m.o. 415 ms (CA), 6 m.o. 172 ms (CL), 9 m.o. 199 ms (IA)
+# DEFAULT_TH is 10 % of the maximum over 6 and 9 months pooled, the counterparts of Kobayashi's
+# younger and older group, whose trials he also pooled: 199 ms -> 20 ms. All four ages pooled would
+# be 41.5 ms, set by a single CA at 3 months. '--th auto' applies the rule to whatever data is
+# analysed instead.
+TH_FRACTION = 0.1
+DEFAULT_TH = 20.0
+TIMED_LIMBS = ('IA', 'IL', 'CA', 'CL')
 
 def is_roll_to_left(data):
     """ Returns 'True' if the data shows a roll to the left side. Else,
@@ -201,7 +216,7 @@ def get_timing_moving_limb(T_TR, T_Limb, Th):
     """ Returns the timing of a moving limb relative to the torso as a string:
     'leading' if T_Limb < T_TR - Th, 'following' if T_Limb > T_TR + Th, else 'synchronous'.
     Kobayashi's following limb is the one that pushes off late (CL in patterns B, D, E).
-    Th is in ms; currently the same value as the stationary window (--range). """
+    Th is in ms; since 03.11.2026 its own parameter (--th), no longer the stationary window. """
     # 19.10.2026 Reverted to Kobayashi's definition after a test with the labels swapped:
     # "If the velocity of the moving limb reached a maximum before the TR maximum, dT had a
     # negative value (i.e., the moving limb leads the TR)." The swapped version only turns
@@ -214,7 +229,36 @@ def get_timing_moving_limb(T_TR, T_Limb, Th):
     else:
         return 'synchronous'
 
-def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_limb_r2=MIN_LIMB_R2):
+def max_abs_dT(stats_list):
+    """ Largest |T_limb - T_TR| over the moving limbs of the given episodes (analysis_kobayashi
+    dicts), and (limb, index into stats_list) of where it is. A stationary IA/IL has no T. """
+    best, where = -np.inf, None
+    for i, st in enumerate(stats_list):
+        for limb in TIMED_LIMBS:
+            if limb in ('IA', 'IL') and st[f'Stationary_{limb}']:
+                continue
+            dT = abs(st[f'T_{limb}'] - st['T_TR'])
+            if dT > best:
+                best, where = dT, (limb, i)
+    return best, where
+
+def kobayashi_th(stats_list, fraction=TH_FRACTION):
+    """ Kobayashi's rule for Th: 'fraction' (10 %) of the maximum |dT| of the moving limbs. """
+    return fraction * max_abs_dT(stats_list)[0]
+
+def label_timings(stats, Th):
+    """ (Re)labels every moving limb of one analysed episode leading/synchronous/following with
+    band +-Th, in place. Nothing else in the analysis depends on Th, so a Th that is only known once
+    every episode is analysed ('--th auto') is applied with this afterwards. """
+    for limb in TIMED_LIMBS:
+        if limb in ('IA', 'IL') and stats[f'Stationary_{limb}']:
+            stats[f'Timing_{limb}'] = 'stationary'
+        else:
+            stats[f'Timing_{limb}'] = get_timing_moving_limb(stats['T_TR'], stats[f'T_{limb}'], Th=Th)
+    stats['Th'] = Th
+    return stats
+
+def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_limb_r2=MIN_LIMB_R2, Th=None):
     """ Kobayashi 2016 analysis of one filtered episode (index: time in ms, columns TR, IA, IL,
     CA, CL in mm, roll in +y). The defaults are the paper's infant values; MIMo's come from the
     command line. Returns a dict, or None if the torso fit is rejected -- or, with
@@ -224,7 +268,8 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_l
     2. Fits CA and CL, which Kobayashi always treats as moving: T_CA, T_CL, V_CA, V_CL.
     3. Classifies IA and IL as stationary if their net displacement in T_TR +- T_H, divided by
        the window length, is at most 'thresh' mm/s, and fits the moving ones (T, V, direction from the sign of V).
-    4. Labels every moving limb leading/synchronous/following against T_TR with Th = T_H.
+    4. Labels every moving limb leading/synchronous/following against T_TR with band +-Th
+       (03.11.2026; Th=None is the old behaviour, Th = T_H).
     5. Records R^2 of every moving limb's fit (R2_<limb>, NaN for a stationary IA/IL) and, if
        'min_limb_r2' is given, rejects the episode when one of them is at most that value.
 
@@ -288,23 +333,6 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_l
         direction_il = 'forward' if V_IL > 0 else 'backward'
         r2_limbs['IL'] = r2_score(df_filtered['IL'], fit_IL)
 
-    if min_limb_r2 is not None:
-        # "no more than 0.6" excludes, so <=; NaN (stationary) compares False and passes.
-        failed = [limb for limb, v in r2_limbs.items() if v <= min_limb_r2]
-        if failed:
-            print("Too low limb R-squared value: " + ', '.join(f"{l} {r2_limbs[l]:.2f}" for l in failed))
-            return None
-
-    # Calculate timing of moving limbs (leading, synchronous, following)
-    Timing_CA = get_timing_moving_limb(T_TR, T_CA, Th=T_H)
-    Timing_CL = get_timing_moving_limb(T_TR, T_CL, Th=T_H)
-    Timing_IL = 'stationary'
-    Timing_IA = 'stationary'
-    if not stationary_il:
-        Timing_IL = get_timing_moving_limb(T_TR, T_IL, Th=T_H)
-    if not stationary_ia:
-        Timing_IA = get_timing_moving_limb(T_TR, T_IA, Th=T_H)
-
     entry_stats = {
         'Stationary_IA': stationary_ia,
         'Stationary_IL': stationary_il,
@@ -320,14 +348,25 @@ def analysis_kobayashi(df_filtered: pd.DataFrame, thresh=100.0, T_H=250.0, min_l
         'V_IL': V_IL,
         'Direction_IA': direction_ia,
         'Direction_IL': direction_il,
-        'Timing_IA': Timing_IA,
-        'Timing_IL': Timing_IL,
-        'Timing_CA': Timing_CA,
-        'Timing_CL': Timing_CL,
         'T_H': T_H,
         'R2_TR': r2,
         **{f'R2_{limb}': v for limb, v in r2_limbs.items()},
     }
+
+    # Do not discard data if trunk fit is OK, but limb fit is not. Then, we only do not classify the movement
+    # pattern, but we still classify the support pattern!
+    if min_limb_r2 is not None:
+        # "no more than 0.6" excludes, so <=; NaN (stationary) compares False and passes.
+        failed = [limb for limb, v in r2_limbs.items() if v <= min_limb_r2]
+        if failed:
+            print("Too low limb R-squared value: " + ', '.join(f"{l} {r2_limbs[l]:.2f}" for l in failed))
+            entry_stats['R2_Limb_Failed'] = True
+            return entry_stats
+
+    entry_stats['R2_Limb_Failed'] = False
+        
+    # Calculate timing of moving limbs (leading, synchronous, following)
+    label_timings(entry_stats, T_H if Th is None else Th)
 
     return entry_stats
 
@@ -406,13 +445,20 @@ if __name__ == '__main__':
     # from failed IA fits), i.e. a factor 8.8 and 880 mm/s. That makes 82.5 % of episodes
     # 'Two Stationary'. The maximum grows with the number of trials (his 129, our 1797 x 4) and
     # disagrees with the speed-based factor of ~5 from V_TR.
-    parser.add_argument('--thresh', type=int, default=300,
+    # (That rejection scaled the stationary window and threshold along with Th; since 03.11.2026
+    # the 10 % rule sets Th alone, and the window and threshold stay Kobayashi's.)
+    # 03.11.2026 Back to Kobayashi's own window and threshold, 250 ms / 100 mm/s, fixed from now on.
+    # What used to be scaled with them, the synchronous band Th, is its own parameter (--th).
+    parser.add_argument('--thresh', type=float, default=100.0,
                         help="Net displacement per time (mm/s) in the window below which IA/IL count as stationary. "
-                             "Default 300 = Kobayashi's 100 mm/s with time compressed 3x.")
-    parser.add_argument('--range', type=int, default=83,
-                        help="Half-width (ms) of the window around T_TR for the stationary test, "
-                             "and Th for leading/synchronous/following. Default 83 = Kobayashi's "
-                             "250 ms with time compressed 3x.")
+                             "Default 100, Kobayashi's.")
+    parser.add_argument('--range', type=float, default=250.0,
+                        help="T_H, half-width (ms) of the window around T_TR for the stationary test. "
+                             "Default 250, Kobayashi's. No longer Th, see --th.")
+    parser.add_argument('--th', type=lambda v: v if v == 'auto' else float(v), default=DEFAULT_TH,
+                        help="Th (ms): half-width of the synchronous band for the timing of the moving limbs. "
+                             f"Default {DEFAULT_TH:g} = 10 %% of the max |dT| at 6 and 9 months, see DEFAULT_TH; "
+                             "'auto' = 10 %% of the max |dT| of this data.")
     # 28.10.2026 Kobayashi's R^2 check for the moving limbs, see 'analysis_kobayashi'.
     # 29.10.2026 On by default; 'none' turns it off and reproduces the reports written before.
     parser.add_argument('--min_limb_r2', type=lambda v: None if v.lower() == 'none' else float(v),
@@ -468,7 +514,8 @@ if __name__ == '__main__':
             df_episode = df_episode.apply(lambda s: smooth_x_butterworth(s.values, fs=fs))
 
             entry_stats = analysis_kobayashi(df_episode, thresh=args.thresh, T_H=args.range,
-                                             min_limb_r2=args.min_limb_r2)
+                                             min_limb_r2=args.min_limb_r2,
+                                             Th=None if args.th == 'auto' else args.th)
 
             if entry_stats is None:
                 continue
@@ -478,11 +525,20 @@ if __name__ == '__main__':
 
             stats_list.append(entry_stats)
 
+    max_dT, (limb_max, i_max) = max_abs_dT(stats_list)
+    print(f"max |dT| of the moving limbs: {max_dT:.0f} ms ({limb_max}, run {stats_list[i_max]['Run']}, "
+          f"episode {stats_list[i_max]['Episode']}) -> 10 % = {TH_FRACTION * max_dT:.1f} ms")
+    if args.th == 'auto':
+        args.th = TH_FRACTION * max_dT
+        for entry_stats in stats_list:
+            label_timings(entry_stats, args.th)
     df_stats = pd.DataFrame(stats_list)
+    df_stats_movement = pd.DataFrame(s for s in stats_list if not s['R2_Limb_Failed'])
     df_stats['Support_Pattern'] = df_stats.apply(classify_support, axis=1)
-    df_stats['Movement_Pattern'] = df_stats.apply(classify_movement, axis=1)
-    df_stats['Movement_Pattern_Ext'] = df_stats.apply(classify_movement_extended, axis=1)
-    df_stats['Timing_Tuple'] = df_stats.apply(timing_tuple, axis=1)
+    df_stats_movement['Support_Pattern'] = df_stats.apply(classify_support, axis=1)
+    df_stats_movement['Movement_Pattern'] = df_stats_movement.apply(classify_movement, axis=1)
+    df_stats_movement['Movement_Pattern_Ext'] = df_stats_movement.apply(classify_movement_extended, axis=1)
+    df_stats_movement['Timing_Tuple'] = df_stats_movement.apply(timing_tuple, axis=1)
 
     V_TR_mean = df_stats['V_TR'].mean()
     V_CA_mean = df_stats['V_CA'].mean()
@@ -499,7 +555,7 @@ if __name__ == '__main__':
     print(f"V_CA_std: {V_CA_std} 1/s")
     print(f"V_CL_std: {V_CL_std} 1/s")
 
-    print(f"T_H: {args.range} ms, stationary threshold: {args.thresh} mm/s")
+    print(f"T_H: {args.range:g} ms, stationary threshold: {args.thresh:g} mm/s, Th: {args.th:.1f} ms")
 
     n = len(df_stats)
     print(f"\nSupport patterns (n = {n}):")
@@ -507,17 +563,18 @@ if __name__ == '__main__':
     for pattern in SUPPORT_PATTERNS:
         count = support_counts.get(pattern, 0)
         print(f"  {pattern:<36} {count:>5}  {100.0 * count / n:5.1f} %")
-    print(f"\nMovement patterns, Kobayashi's Table 1 / extended (n = {n}):")
-    table1_counts = df_stats['Movement_Pattern'].value_counts()
-    extended_counts = df_stats['Movement_Pattern_Ext'].value_counts()
+    n_movement = len(df_stats_movement)
+    print(f"\nMovement patterns, Kobayashi's Table 1 / extended (n = {n_movement}):")
+    table1_counts = df_stats_movement['Movement_Pattern'].value_counts()
+    extended_counts = df_stats_movement['Movement_Pattern_Ext'].value_counts()
     for pattern in MOVEMENT_PATTERNS_EXTENDED:
         table1 = f"{table1_counts.get(pattern, 0):>5}" if pattern in MOVEMENT_PATTERNS else "    -"
         count = extended_counts.get(pattern, 0)
-        print(f"  {pattern:<3} {table1}  {count:>5}  {100.0 * count / n:5.1f} %")
-    residual = df_stats.loc[df_stats['Movement_Pattern_Ext'] == 'R', 'Timing_Tuple'].value_counts()
+        print(f"  {pattern:<3} {table1}  {count:>5}  {100.0 * count / n_movement:5.1f} %")
+    residual = df_stats_movement.loc[df_stats_movement['Movement_Pattern_Ext'] == 'R', 'Timing_Tuple'].value_counts()
     print(f"\nWhat remains in R ({residual.sum()} episodes, {len(residual)} combinations):")
     for combination, count in residual.head(10).items():
-        print(f"  {count:>5}  {100.0 * count / n:5.1f} %  {combination}")
+        print(f"  {count:>5}  {100.0 * count / n_movement:5.1f} %  {combination}")
 
     if args.save_velocities_npy is not None:
         means_stds = np.array([V_TR_mean, V_CA_mean, V_CL_mean, V_TR_std, V_CA_std, V_CL_std])
@@ -528,7 +585,7 @@ if __name__ == '__main__':
     if args.save_episode_velocities_npy is not None:
         np.save(args.save_episode_velocities_npy, df_stats[['V_TR', 'V_CA', 'V_CL']].to_numpy())
 
-    df_patterns = df_stats[['Run', 'Episode', 'Support_Pattern', 'Movement_Pattern',
+    df_patterns = df_stats_movement[['Run', 'Episode', 'Support_Pattern', 'Movement_Pattern',
                             'Movement_Pattern_Ext', 'Timing_Tuple']]
 
     if args.save_full_report is not None:

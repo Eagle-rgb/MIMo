@@ -84,7 +84,16 @@ def cell_value(rates, metric, threshold):
     return float(np.mean([rate > threshold for rate in rates]))
 
 
-def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, title):
+def text_color(rgba):
+    """Weiß auf dunklen, INK auf hellen Zellen (relative Luminanz nach WCAG)."""
+    def lin(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(c) for c in rgba[:3])
+    return 'white' if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.35 else icdlplot.INK
+
+
+def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, title,
+               annotate=False, annotate_fontsize=6):
     for i, age_physio in enumerate(ages):
         for j, age_morph in enumerate(ages):
             rates = cells.get((age_physio, age_morph))
@@ -98,6 +107,11 @@ def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, tit
             _cell_value = cell_value(rates, metric, threshold)
             ax.add_patch(plt.Rectangle((j, i), CELL, CELL,
                                        color=cmap(_cell_value)))
+            if annotate:
+                # 02.11.2026 Absolute Anzahl erfolgreicher Seeds (Rollrate > threshold) in der Zelle.
+                k = sum(rate > threshold for rate in rates)
+                ax.text(j + CELL / 2, i + CELL / 2, str(k), ha='center', va='center',
+                        fontsize=annotate_fontsize, color=text_color(cmap(_cell_value)))
             # print(f"Source: {int(source[0])}, Physio: {age_physio}, Morph: {age_morph}: {_cell_value*100.0}%")
     # The embodiment the policy was trained on: every other cell is read against it, and on a
     # single panel nothing else says where on the grid the run came from.
@@ -125,18 +139,21 @@ def draw_panel(ax, cells, ages, source, cmap, metric, threshold, label_axes, tit
                                       boxstyle='round,pad=0.3'),
                      color=icdlplot.INK)
 
-def plot(axes, panels, cmap, titles, metric='successful', threshold=0.75):
+def plot(axes, panels, cmap, titles, metric='successful', threshold=0.75, annotate=False,
+         annotate_fontsize=6):
     """ Draws all DCEE grids.
     
     threshold: The success threshold above which a seed counts as successful.
     metric: 'successful' or 'roll_rate'. Influences how colors are chosen.
+    annotate: Writes the absolute number of successful seeds into every cell.
     titles: Titles per DCEE grid. If 'None', no titles are drawn.
     """
     if titles is None:
         titles = []
     for index, ((cells, ages, source, _posture), ax) in enumerate(zip(panels, axes)):
         draw_panel(ax, cells, ages, source, cmap, metric, threshold,
-                label_axes=(index == 0), title=titles[index] if index < len(titles) else '')
+                label_axes=(index == 0), title=titles[index] if index < len(titles) else '',
+                annotate=annotate, annotate_fontsize=annotate_fontsize)
 
 def main():
     matplotlib.use('Agg')
@@ -163,6 +180,8 @@ def main():
                              "single panel gets no title unless one is asked for: it would "
                              "repeat what the caption already says.")
     parser.add_argument('--no_colorbar', action='store_true')
+    parser.add_argument('--annotate', action='store_true',
+                        help="Write the number of successful seeds into every cell.")
     parser.add_argument('--cbar_fraction', default=None, type=float,
                         help="Width of the colorbar as a fraction of the axes (matplotlib's "
                              "'fraction'). Default 0.05 for one panel, 0.02 for several -- the "
@@ -198,7 +217,7 @@ def main():
                              constrained_layout=True, squeeze=False)
     axes = list(axes[0])
     cmap = mcolors.LinearSegmentedColormap.from_list('dcee', list(RAMP))
-    plot(axes, panels, cmap, titles, args.metric, args.threshold)
+    plot(axes, panels, cmap, titles, args.metric, args.threshold, annotate=args.annotate)
 
     if not args.no_colorbar:
         # icdlplot's default label is the success rate; --metric=roll_rate is a different

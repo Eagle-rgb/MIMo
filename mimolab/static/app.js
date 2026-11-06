@@ -754,6 +754,80 @@
     dceeTimer = setTimeout(drawDcee, 350);
   });
 
+  /* ---------- rename --------------------------------------------------------------------- */
+
+  /* The preview is checked on the server, not here. Whether a name is usable depends on what is
+     already on disk and on what the queue is working on -- the input can only show the shape. */
+  var renameTimer = null;
+
+  function renameFields(form) {
+    var data = new FormData(form);
+    return { posture: data.get('posture') || '', name: data.get('name') || '',
+             date: data.get('date') || '', new_name: (data.get('new_name') || '').trim() };
+  }
+
+  function checkRename(form) {
+    var f = renameFields(form);
+    var preview = form.querySelector('[data-rename-preview]');
+    var msg = form.querySelector('[data-rename-msg]');
+    var button = form.querySelector('button[type=submit]');
+    if (preview) {
+      preview.textContent = (f.date ? f.date + '_' : '') + f.posture + '_'
+                          + (f.new_name || '…') + '_run_0';
+    }
+    if (!f.new_name || f.new_name === f.name) {
+      button.disabled = true;
+      msg.textContent = f.new_name ? 'unchanged' : '';
+      return;
+    }
+    var query = '/api/rename/plan?posture=' + encodeURIComponent(f.posture)
+              + '&name=' + encodeURIComponent(f.name)
+              + '&new_name=' + encodeURIComponent(f.new_name)
+              + (f.date ? '&date=' + encodeURIComponent(f.date) : '');
+    fetch(query).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error(data.detail || ('request failed (' + res.status + ')'));
+        return data;
+      });
+    }).then(function (p) {
+      button.disabled = false;
+      msg.textContent = p.moves.length + ' directories'
+        + (p.unindexed.length ? ' (' + p.unindexed.length + ' not in the index)' : '')
+        + ', ' + p.n_scalars + ' curve rows, ' + p.n_evals + ' evaluations, '
+        + p.payloads.length + ' payload(s)';
+    }).catch(function (err) {
+      button.disabled = true;
+      msg.textContent = err.message;
+    });
+  }
+
+  document.addEventListener('input', function (e) {
+    var form = e.target.closest && e.target.closest('[data-rename-form]');
+    if (!form) return;
+    clearTimeout(renameTimer);
+    renameTimer = setTimeout(function () { checkRename(form); }, 350);
+  });
+
+  document.addEventListener('submit', function (e) {
+    var form = e.target.closest('[data-rename-form]');
+    if (!form) return;
+    e.preventDefault();
+    var f = renameFields(form);
+    var msg = form.querySelector('[data-rename-msg]');
+    var button = form.querySelector('button[type=submit]');
+    if (!window.confirm('Rename ' + f.name + ' to ' + f.new_name
+                        + '?\n\nThis moves the run directories on disk.')) return;
+    button.disabled = true;
+    msg.textContent = 'Renaming…';
+    post('/api/rename', new FormData(form)).then(function (report) {
+      msg.textContent = 'Renamed. Opening ' + report.new_name + '…';
+      window.location.href = report.href;
+    }).catch(function (err) {
+      button.disabled = false;
+      msg.textContent = err.message;
+    });
+  });
+
   /* ---------- actions -------------------------------------------------------------------- */
 
   function post(url, body) {

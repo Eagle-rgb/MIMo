@@ -1377,6 +1377,174 @@ def _render_job():
     return f"{len(videos)} video(s) under one run, served as h264, and nothing outside it"
 
 
+@check("renaming an experiment carries the whole index with it")
+def _rename():
+    """Run against a throwaway models/ and a throwaway database: this check moves directories.
+
+    An 'mv' is the thing this has to beat. reindex() prunes runs, scalars and event_files for a
+    directory that disappeared and never touched evals, so after a bare 'mv' the stored
+    evaluations stay keyed on run ids that no longer exist -- a renamed experiment with no
+    results, and its numbers still in the database. Every assertion below is one of the places
+    that reference lives.
+    """
+    from . import rename as renamer
+
+    real_root, real_models = SETTINGS.mimo_root, SETTINGS.models_root
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            models = Path(tmp) / "models"
+            holder = models / "roll_over" / "26-01-01" / "supine"
+            holder.mkdir(parents=True)
+            for suffix in ("_run_0", "_run_1"):
+                run = holder / ("26-01-01_supine_demo" + suffix)
+                run.mkdir()
+                (run / "data.yml").write_text("algorithm: PPO\nnum_train: 10\npbrs: true\n")
+                (run / "model_1.zip").write_bytes(b"not really a zip")
+            # A seed whose scp failed: no data.yml, so the index skips it, but group_spec() globs
+            # it. It has to travel along or it stays behind as a stray experiment of its own.
+            (holder / "26-01-01_supine_demo_run_2").mkdir()
+            # An experiment whose name merely starts the same way must not be touched by any of it.
+            decoy = holder / "26-01-01_supine_demo2_run_0"
+            decoy.mkdir()
+            (decoy / "data.yml").write_text("algorithm: PPO\n")
+
+            configure(mimo_root=tmp, models_root=models)
+            db.reset_connection()
+            indexer.reindex(models)
+
+            old_ids = ["roll_over/26-01-01/supine/26-01-01_supine_demo_run_0",
+                       "roll_over/26-01-01/supine/26-01-01_supine_demo_run_1"]
+            indexed = {r["run_id"] for r in db.query("SELECT run_id FROM runs")}
+            assert set(old_ids) <= indexed, indexed
+
+            # One curve, one stored evaluation and one --group job with its payload: the four
+            # tables plus the file on disk that a rename has to carry.
+            steps, vals = db.pack_series([(0, 0.1), (10, 0.9)])
+            db.execute("INSERT INTO scalars (run_id, tag, n, steps, vals) VALUES (?,?,?,?,?)",
+                       (old_ids[0], "rollout/ep_rho_max_mean", 2, steps, vals))
+            stem = str(holder / "26-01-01_supine_demo")
+            payload = {"group": stem, "checkpoint": "last",
+                       "rows": [{"run": Path(p).name, "model": f"{models / p}/model_1.zip",
+                                 "rolled": 1.0} for p in old_ids]}
+            payload_path = SETTINGS.eval_dir / "job.json"
+            payload_path.write_text(json.dumps(payload))
+            db.execute("""INSERT INTO jobs (job_id, kind, cmd, label, run_path, started_at,
+                                            finished_at, state)
+                          VALUES (?,?,?,?,?,?,?,'finished')""",
+                       ("job", "group", f"eval_rollover.py --group {stem}",
+                        "demo (supine, 2 seeds)", str(payload_path), 1.0, 2.0))
+            for run_id in old_ids:
+                db.execute("""INSERT INTO evals (run_id, checkpoint, rolled, rho_mean, raw,
+                                                 created_at)
+                              VALUES (?, 'model_1.zip', 1.0, 0.98, ?, 1.0)""",
+                           (run_id, json.dumps({"run": Path(run_id).name,
+                                                "model": f"{models / run_id}/model_1.zip"})))
+
+            # The guards, before anything moves.
+            for bad in ("", "  ", "has space", "slash/name", "demo_run_7", "-leading"):
+                try:
+                    renamer.check_name(bad)
+                except ValueError:
+                    continue
+                raise AssertionError(f"'{bad}' was accepted as a model name")
+            for refused, why in ((lambda: renamer.plan("26-01-01", "supine", "demo", "demo2"),
+                                  "renaming onto a name that exists"),
+                                 (lambda: renamer.plan("26-01-01", "supine", "demo", "demo"),
+                                  "renaming to the current name"),
+                                 (lambda: renamer.plan("26-01-01", "supine", "nope", "x"),
+                                  "an experiment that does not exist")):
+                try:
+                    refused()
+                except (ValueError, KeyError):
+                    continue
+                raise AssertionError(f"{why} was not refused")
+
+            before = queries.experiment("26-01-01", "supine", "demo")
+            assert before["group_spec"] is None, \
+                "the empty sibling should already make the group path unsafe"
+
+            report = renamer.rename("26-01-01", "supine", "demo", "demo_v2")
+            assert len(report["moves"]) == 3, report["moves"]
+            assert report["unindexed"] == [str(holder / "26-01-01_supine_demo_run_2")], report
+
+            # Filesystem: the three directories moved, the decoy did not.
+            on_disk = sorted(p.name for p in holder.iterdir())
+            assert on_disk == ["26-01-01_supine_demo2_run_0",
+                               "26-01-01_supine_demo_v2_run_0",
+                               "26-01-01_supine_demo_v2_run_1",
+                               "26-01-01_supine_demo_v2_run_2"], on_disk
+            assert (decoy / "data.yml").exists(), "the decoy experiment was moved"
+
+            # Index: the experiment is found under the new name, with its curve, its evaluation
+            # and nothing left over under the old one.
+            new_ids = [i.replace("_demo_run_", "_demo_v2_run_") for i in old_ids]
+            after = queries.experiment("26-01-01", "supine", "demo_v2")
+            assert after is not None and after["n_seeds"] == 2, after
+            assert queries.experiment("26-01-01", "supine", "demo") is None, \
+                "the old experiment is still in the index"
+            assert [r["run_id"] for r in after["runs"]] == new_ids, after["runs"]
+            for run in after["runs"]:
+                assert Path(run["path"]).is_dir(), run["path"]
+                assert run["model_name"] == "demo_v2", run["model_name"]
+            steps_back, vals_back = db.series(new_ids[0], "rollout/ep_rho_max_mean")
+            assert steps_back == [0, 10] and [round(v, 3) for v in vals_back] == [0.1, 0.9], \
+                f"the curve did not follow the run: {steps_back}, {vals_back}"
+            summary = queries.group_eval_summary(new_ids)
+            assert summary and summary["runs"] == 2, summary
+            assert db.one("SELECT COUNT(*) n FROM evals WHERE run_id LIKE '%_demo_run_%'")["n"] == 0
+            for row in db.query("SELECT raw FROM evals"):
+                assert "demo_v2" in row["raw"] and "_demo_run_" not in row["raw"], row["raw"]
+            for row in db.query("SELECT path FROM event_files"):
+                assert "_demo_run_" not in row["path"], row["path"]
+
+            # The job and its payload: this is what the experiment page matches its stored result
+            # by, so a stale --group path here reads as "never evaluated".
+            job = db.one("SELECT cmd, label, run_path FROM jobs WHERE job_id='job'")
+            assert job["cmd"].endswith("_demo_v2"), job["cmd"]
+            assert job["label"].startswith("demo_v2 "), job["label"]
+            stored = json.loads(payload_path.read_text())
+            assert stored["group"] == str(holder / "26-01-01_supine_demo_v2"), stored["group"]
+            assert all("_demo_v2_run_" in r["model"] and r["run"].count("demo_v2") == 1
+                       for r in stored["rows"]), stored["rows"]
+            assert evals.group_json("26-01-01", "supine", "demo_v2") is None, \
+                "a group path is offered while the empty sibling is still there"
+
+            # And once the empty sibling is gone the group path is exact again -- the rename
+            # neither fixed nor broke that, it carried it.
+            (holder / "26-01-01_supine_demo_v2_run_2").rmdir()
+            assert queries.experiment("26-01-01", "supine", "demo_v2")["group_spec"] == \
+                str(holder / "26-01-01_supine_demo_v2")
+            assert (evals.group_json("26-01-01", "supine", "demo_v2") or {}).get("job_id") == "job"
+
+            # The route refuses the same things the function does, and reports the new address.
+            from fastapi.testclient import TestClient
+            from . import app as appmod
+            client = TestClient(appmod.app)
+            bad = client.post("/api/rename", data={"posture": "supine", "date": "26-01-01",
+                                                   "name": "demo_v2", "new_name": "has space"})
+            assert bad.status_code == 400, bad.status_code
+            ok = client.post("/api/rename", data={"posture": "supine", "date": "26-01-01",
+                                                  "name": "demo_v2", "new_name": "demo_v3"})
+            assert ok.status_code == 200, ok.text
+            assert ok.json()["href"].endswith("name=demo_v3&date=26-01-01"), ok.json()
+            assert (holder / "26-01-01_supine_demo_v3_run_0").is_dir()
+
+            # Offline is a browsing copy of models/, so it must not move anything.
+            configure(mimo_root=tmp, models_root=models, offline=True)
+            try:
+                renamer.rename("26-01-01", "supine", "demo_v3", "demo_v4")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("offline mode renamed a directory")
+            assert (holder / "26-01-01_supine_demo_v3_run_0").is_dir()
+        finally:
+            db.reset_connection()
+            configure(mimo_root=real_root, models_root=real_models)
+            db.reset_connection()
+    return "3 directories, 2 runs, 1 curve, 2 evaluations, 1 job and 1 payload followed the name"
+
+
 def main():
     configure(mimo_root=None)
     db.reset_connection()

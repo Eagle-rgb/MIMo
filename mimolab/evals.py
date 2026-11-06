@@ -764,6 +764,28 @@ def status():
             "concurrency": EVAL_CONCURRENCY, "eta_seconds": eta}
 
 
+def active_paths():
+    """Every run directory, group path and run id the *live* queue still refers to.
+
+    The 'jobs' table is not the answer to "is anything running": the queue lives in memory, so a
+    row left 'queued' by an app that has since been restarted is never going to run. This database
+    holds several of those from October 2026. What may not be renamed or moved under the worker's
+    feet is what is in this set.
+    """
+    with _lock:
+        tasks = [_current["task"]] + list(_queue.queue)
+    refs = set()
+    for task in tasks:
+        if not task:
+            continue
+        for key in ("group_spec", "model", "run_id", "run_path"):
+            if task.get(key):
+                refs.add(str(task[key]))
+        for run_id in task.get("run_ids") or []:
+            refs.add(str(run_id))
+    return refs
+
+
 def sweep_rows(run_id, checkpoint):
     """Every fed-goal result for one checkpoint, for the goal-response chart."""
     rows = db.query("""SELECT policy_goal, rolled, side, rho_mean FROM evals

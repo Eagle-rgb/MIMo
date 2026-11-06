@@ -45,6 +45,7 @@ hyperparameters (`data.yml`), the training history (the TensorBoard event file) 
 | `queries.py` | Filtering, faceting, grouping by experiment |
 | `plots.py` | matplotlib charts (light and dark), rendered server-side |
 | `evals.py` | The serial evaluation queue around `eval_rollover.py`, single runs and `--group` |
+| `rename.py` | Renaming an experiment: its run directories and every reference to them |
 | `tb.py` | On-demand TensorBoard for a selection |
 | `app.py` | Routes |
 
@@ -52,6 +53,36 @@ State lives in `~/MIMo/.mimolab/` — on the shared home on purpose, so job stat
 restart and every log stays greppable from any host without the app running.
 
 ## Things that are the way they are for a reason
+
+**Renaming an experiment is one operation, not an `mv` — 05.11.2026.** The Rename panel on the
+experiment page (and `python -m mimolab.rename`) moves the run directories of all its seeds *and*
+rewrites everything the index says about them. That is not a convenience: the directory name is
+the experiment's identity here. `runs.run_id` is the path relative to `models/`; `scalars`,
+`event_files` and `evals` are keyed on it; `jobs.cmd` holds the `--group` path by which the
+experiment page finds its stored result; and the payloads in `.mimolab/evals/` carry an absolute
+path to every seed's checkpoint, which `results/plot_eval_success.py` reads to draw the figure.
+After a bare `mv`, `reindex()` would prune `runs`, `scalars` and `event_files` for the directory
+that disappeared and index the new one — but it never touched `evals`, so every stored evaluation
+would stay keyed on a run id that no longer exists: a renamed experiment showing no results, with
+its numbers still in the database.
+
+Three choices inside it worth knowing. It renames an **experiment at a time, never one seed** —
+the name is what groups seeds, so renaming one would split it off as an experiment of its own.
+**Seed directories the index does not know about travel along**, because an empty directory left
+by a failed `scp` is still globbed by `group_spec()`, and leaving it behind would both carry the
+`No safe --group path` problem over to the new name and leave a stray experiment under the old
+one. And the substitution is **one pass over an alternation**, not a `str.replace` per pair:
+chained replacements rewrite their own output, so renaming `demo` to `demo_v2` first substituted
+the absolute path and then matched `demo` inside the result, producing `demo_v2_v2` — which is the
+common case, since extending the old name is what fixing a typo in a number looks like.
+
+What it deliberately leaves alone: `data.yml` (it records the hyperparameters, and `save_model` is
+on `illustrations.py`'s exclusion list — the name is not part of what the run *is*, which is why a
+rename is safe at all), the logs under `.mimolab/logs/` (a log records a command that really ran
+with those arguments), and the H.264 cache, which is keyed on `(path, mtime, size)` and so costs
+one more transcode. A rename is refused while the **live** queue still refers to the runs — not
+when a `jobs` row merely says `queued`, because the queue is in memory and rows left by a
+restarted app would block it forever.
 
 **Posture comes from the path, never from `data.yml`.** All 539 stored runs omit
 `roll_over_starting_position` — it is on the deliberate exclusion list in `illustrations.py`.

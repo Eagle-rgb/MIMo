@@ -61,7 +61,7 @@ DEFAULT_SOURCES = {
     3: os.path.join(HERE, 'metabolicpen_age3/26-10-12_supine_age3_metabolicpen34_kobayashicollect.csv'),
     6: os.path.join(HERE, 'metabolicpen_age6/26-10-08_supine_age6_metabolicpen34_kobayashicollect.csv'),
     9: os.path.join(HERE, 'metabolicpen/26-10-11_supine_age9_metabolicpen34_kobayashicollect.csv')}
-DEFAULT_REFDATA = '/run/media/lphilipp/My Passport/Leon Philipp/MIMo_260618/results/kobayashi/refdata'
+DEFAULT_REFDATA = '/home/lphilipp/MIMo/results/kobayashi/refdata'
 THESIS_FONT = '/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Light.ttf'
 
 
@@ -102,9 +102,12 @@ def save(fig, out_dir, name):
 
 # ---------------------------------------------------------------- analysis, as in kobayashi16.py
 
-def analyse(path, age, thresh, th, min_limb_r2=k.MIN_LIMB_R2):
+def analyse(path, age, thresh, th, min_limb_r2=k.MIN_LIMB_R2, Th=None):
     """ Every episode of one collected CSV, through the functions of kobayashi16.py. An episode
-    analysis_kobayashi rejects (trunk fit, or with 'min_limb_r2' a moving limb's) has stats None. """
+    analysis_kobayashi rejects (trunk fit, or with 'min_limb_r2' a moving limb's) has stats None.
+    'th' is T_H, the stationary window. 03.11.2026 'Th' is the synchronous band: None = th (the old
+    behaviour, which kobayashi16_boundary.py relies on), 'auto' = 10 % of the max |dT| of this CSV
+    as in 'kobayashi16.py --th auto', or a number in ms. """
     out = []
     df = pd.read_csv(path, index_col=['Run', 'Episode', 'Time'])
     for (run, ep), d in df.groupby(['Run', 'Episode']):
@@ -122,14 +125,23 @@ def analyse(path, age, thresh, th, min_limb_r2=k.MIN_LIMB_R2):
             rec, (b0, b1), (lo, hi) = k.fit_normalized_to_sigmoid(f[limb].copy())
             e['fit'][limb] = dict(b0=b0, b1=b1, lo=lo, hi=hi, r2=r2_score(f[limb], rec), T=-b0 / b1,
                                   V=k.calculate_max_sigmoid_velocity(b1))
-        stats = k.analysis_kobayashi(f.copy(), thresh=thresh, T_H=th, min_limb_r2=min_limb_r2)
-        e['stats'] = stats
-        if stats is not None:
-            stats['Support_Pattern'] = k.classify_support(stats)
+        e['stats'] = k.analysis_kobayashi(f.copy(), thresh=thresh, T_H=th, min_limb_r2=min_limb_r2,
+                                          Th=None if Th == 'auto' else Th)
+        out.append(e)
+    analysed = [e['stats'] for e in out if e['stats'] is not None]
+    if Th == 'auto':
+        Th = k.kobayashi_th(analysed)
+        for stats in analysed:
+            k.label_timings(stats, Th)
+    for stats in analysed:
+        stats['Support_Pattern'] = k.classify_support(stats)
+
+        # If trunk fit is OK, but a limb fit is not, then we still classify support pattern, but
+        # we do not classify movement patterns.
+        if not stats['R2_Limb_Failed']:
             stats['Movement_Pattern_Ext'] = k.classify_movement_extended(stats)
             stats['Movement_Pattern'] = k.classify_movement(stats)
-        out.append(e)
-    print(f"Age {age}: {len(out)} episodes, {sum(e['stats'] is not None for e in out)} analysed")
+    print(f"Age {age}: {len(out)} episodes, {len(analysed)} analysed support, {sum(a['R2_Limb_Failed'] for a in analysed)} analysed movement.")
     return out
 
 
@@ -309,7 +321,7 @@ def fig_timing(e, out_dir, width):
     rows = ['IA', 'IL', 'CA', 'CL']
     dts = {l: stats[f'T_{l}'] - stats['T_TR'] for l in rows
            if not (l in ('IA', 'IL') and stats[f'Stationary_{l}'])}
-    th = stats['T_H']
+    th = stats['Th']
     lim = max(200, *(abs(v) for v in dts.values())) * 1.12
     fig, ax = plt.subplots(figsize=(width, 1.75))
     fig.subplots_adjust(left=0.07, right=0.98, top=0.86, bottom=0.25)
@@ -351,22 +363,78 @@ def support_pct(es):
 
 # 22.10.2026 One MIMo bar per pattern: X* (CL leading) is folded into X and the tick says so
 # (B/B*), instead of stacking X* on top in a second shade.
-MOVEMENT_TICKS = ['A', 'B/B*', 'C', 'D/D*', 'E/E*', 'F/F*']
+# 03.11.2026 X* is stacked on top of X again, but hatched in the same colour rather than in a
+# second shade, so the bar's total (and the JS divergence, which compares the totals) is
+# unchanged and the ticks are Kobayashi's plain A-F. The legend names the hatching.
+MOVEMENT_TICKS = list('ABCDEF')
+# 31.10.2026 --no_star: only Kobayashi's original A-F, X* goes into R like any other combination.
+STAR = True
+STAR_HATCH = '//////'
+
+
+def movement_ticks():
+    return MOVEMENT_TICKS
+
+
+def movement_split(es, star=None):
+    """ Shares of X and of X* among the episodes that are not R, per pattern A-F, plus the R share
+    of all episodes. Without STAR (or star=False) the X* count as R and the second array is all
+    zero. """
+    ext = [e['stats']['Movement_Pattern_Ext'] for e in es if not e['stats']['R2_Limb_Failed']]
+    if not (STAR if star is None else star):
+        ext = ['R' if p.endswith('*') else p for p in ext]
+    non_r = [p for p in ext if p != 'R']
+    base = np.array([pct(non_r.count(p), len(non_r)) for p in 'ABCDEF'])
+    star = np.array([pct(non_r.count(p + '*'), len(non_r)) for p in 'ABCDEF'])
+    return base, star, pct(len(ext) - len(non_r), len(ext))
 
 
 def movement_folded(es):
-    """ Share of A-F among the episodes that are not R, X* counted as X. """
-    ext = [e['stats']['Movement_Pattern_Ext'] for e in es]
-    non_r = [p.rstrip('*') for p in ext if p != 'R']
-    return np.array([pct(non_r.count(p), len(non_r)) for p in 'ABCDEF']), pct(len(ext) - len(non_r), len(ext))
+    """ Share of A-F among the episodes that are not R, X* counted as X (or as R without STAR). """
+    base, star, r_share = movement_split(es)
+    return base + star, r_share
+
+
+def tint(color, amount=0.3):
+    """ 'color' mixed with white, 'amount' of the colour left: the ground of a hatched bar. """
+    rgb = np.array(matplotlib.colors.to_rgb(color))
+    return tuple(1 - amount * (1 - rgb))
+
+
+def hatched_bar(ax, x, heights, width, color, bottom=0):
+    """ The X* part of a bar: hatched in 'color' on a pale tint of it, no outline. """
+    with plt.rc_context({'hatch.color': color, 'hatch.linewidth': 0.7}):
+        ax.bar(x, heights, width, bottom=bottom, color=tint(color), edgecolor=color, hatch=STAR_HATCH, lw=0)
+
+
+def star_handle(color):
+    return Rectangle((0, 0), 1, 1, facecolor=tint(color), edgecolor=color, hatch=STAR_HATCH, lw=0)
 
 
 def js_divergence(p, q):
     """ Squared Jensen-Shannon distance x 100, natural log -- what kobayashi16_statistics.py prints. """
+    # 03.11.2026 Undefined when one side has no episode at all (e.g. MIMo without the star patterns
+    # at Th 20 ms: every roll is R); it used to come out as a negative number.
+    if np.sum(p) <= 0 or np.sum(q) <= 0:
+        return np.nan
     p, q = np.asarray(p, float) / np.sum(p), np.asarray(q, float) / np.sum(q)
     m = (p + q) / 2
     kl = lambda a: np.sum(np.where(a > 0, a * np.log(np.where(a > 0, a, 1) / np.where(m > 0, m, 1)), 0))
     return 100 * (kl(p) + kl(q)) / 2
+
+
+def load_ref(refdata, kind, study, age):
+    """ A study's pattern shares, or None. 03.11.2026 Movement patterns under STAR come from
+    movement_ext_<study>_age<age>.npy (kobayashi_table1.py) where it exists: (2, 6), X and X*, in %
+    of the study's trials, normalised here over A-F plus X* -- the denominator MIMo's bars use. The
+    plain movement_<study> files are normalised over A-F alone. """
+    if kind == 'movement' and STAR:
+        path = os.path.join(refdata, f'movement_ext_{study}_age{age}.npy')
+        if os.path.exists(path):
+            ext = np.load(path)
+            return 100 * ext / ext.sum()
+    path = os.path.join(refdata, f'{kind}_{study}_age{age}.npy')
+    return np.load(path) if os.path.exists(path) else None
 
 
 def fig_patterns(data, refdata, out_dir, width):
@@ -377,11 +445,10 @@ def fig_patterns(data, refdata, out_dir, width):
         es = [e for e in data[age] if e['stats'] is not None]
         for row, kind in enumerate(('support', 'movement')):
             ax = axes[row, col]
-            cats = SUPPORT_SHORT if kind == 'support' else MOVEMENT_TICKS
+            cats = SUPPORT_SHORT if kind == 'support' else movement_ticks()
             x = np.arange(len(cats))
-            kob = np.load(os.path.join(refdata, f'{kind}_16_age{age}.npy'))
-            other_path = os.path.join(refdata, f'{kind}_{others[age]}_age{age}.npy')
-            other = np.load(other_path) if os.path.exists(other_path) else None
+            kob = load_ref(refdata, kind, '16', age)
+            other = load_ref(refdata, kind, others[age], age)
             groups = [('kob', kob)] + ([('other', other)] if other is not None else []) + [('mimo', None)]
             w = 0.8 / len(groups)
             for j, (name, vals) in enumerate(groups):
@@ -389,15 +456,52 @@ def fig_patterns(data, refdata, out_dir, width):
                 if name == 'mimo':
                     if kind == 'support':
                         mimo = support_pct(es)
+                        ax.bar(xs, mimo, w * 0.92, color=MIMO, lw=0)
                     else:
-                        mimo, r_share = movement_folded(es)
-                    ax.bar(xs, mimo, w * 0.92, color=MIMO, lw=0)
+                        base, star, r_share = movement_split(es)
+                        mimo = base + star
+                        ax.bar(xs, base, w * 0.92, color=MIMO, lw=0)
+                        if STAR:
+                            hatched_bar(ax, xs, star, w * 0.92, MIMO, bottom=base)
                 else:
-                    ax.bar(xs, vals, w * 0.92, color=KOB if name == 'kob' else OTHER, lw=0)
+                    c = KOB if name == 'kob' else OTHER
+                    if vals.ndim == 2:  # X and X* from movement_ext
+                        ax.bar(xs, vals[0], w * 0.92, color=c, lw=0)
+                        hatched_bar(ax, xs, vals[1], w * 0.92, c, bottom=vals[0])
+                    else:
+                        ax.bar(xs, vals, w * 0.92, color=c, lw=0)
             title = f"{'Support' if kind == 'support' else 'Movement'} patterns, {age} m.o."
-            sub = f"JS {js_divergence(kob, mimo):.1f}" + (f", R {r_share:.0f} %" if kind == 'movement' else '')
+            # 03.11.2026 JS for every pair of the three, not only Kobayashi-MIMo. Movement under
+            # STAR as "X (Y)": X without the star patterns -- the plain A-F refdata against MIMo
+            # with X* counted as R, i.e. what --no_star plots -- and Y with them, X and X* summed
+            # on every side, i.e. the bar heights in this figure. Siegel has no X* breakdown, so
+            # its X and Y use the same A-F.
+            folded = {'Kob': kob.sum(axis=0) if kob.ndim == 2 else kob, 'MIMo': mimo}
+            if other is not None:
+                folded['Other'] = other.sum(axis=0) if other.ndim == 2 else other
+            plain = None
+            if kind == 'movement' and STAR:
+                plain = {'Kob': np.load(os.path.join(refdata, f'movement_16_age{age}.npy')),
+                         'MIMo': movement_split(es, star=False)[0]}
+                if other is not None:
+                    plain['Other'] = np.load(os.path.join(refdata, f'movement_{others[age]}_age{age}.npy'))
+            lines = []
+            for a, b in (('Kob', 'MIMo'), ('Kob', 'Other'), ('Other', 'MIMo')):
+                if a not in folded or b not in folded:
+                    continue
+                fmt = lambda v: '\u2013' if np.isnan(v) else f'{v:.1f}'
+                js = fmt(js_divergence(folded[a], folded[b]))
+                if plain is not None:
+                    js = f"{fmt(js_divergence(plain[a], plain[b]))} ({js})"
+                lines.append(f"JS {a}\u2013{b} {js}")
+                print(f"{kind} {age} m.o.: JS {a}-{b} {js}")
+            if kind == 'movement':
+                lines.append(f"R {r_share:.0f} %")
+            sub = '\n'.join(lines)
             ax.set_title(title, fontweight='normal')
-            ax.text(1.0, 1.04, sub, transform=ax.transAxes, ha='right', va='bottom', fontsize=7.5, color=MUTED)
+            # 03.11.2026 Inside the axes, top right, instead of above it next to the title.
+            ax.text(0.98, 0.97, sub, transform=ax.transAxes, ha='right', va='top', fontsize=7.5,
+                    color=MUTED, linespacing=1.3)
             ax.set_xticks(x)
             ax.set_xticklabels(cats)
             ax.set_ylim(0, 100)
@@ -405,8 +509,12 @@ def fig_patterns(data, refdata, out_dir, width):
             if col == 0:
                 ax.set_ylabel('Rolls [%]')
     handles = [Rectangle((0, 0), 1, 1, color=c) for c in (KOB, OTHER, MIMO)]
-    fig.legend(handles, ['Kobayashi 2016', 'Other', 'MIMo'],
-               loc='upper center', ncol=3, bbox_to_anchor=(0.54, 1.0), handlelength=1.0, columnspacing=1.2)
+    labels = ['Kobayashi 2016', 'Other', 'MIMo']
+    if STAR:
+        handles.append(star_handle(MUTED))
+        labels.append('hatched: CL leading (X*)')
+    fig.legend(handles, labels, loc='upper center', ncol=len(handles), bbox_to_anchor=(0.54, 1.0),
+               handlelength=1.0, columnspacing=1.2)
     save(fig, out_dir, 'patterns')
 
 
@@ -420,11 +528,14 @@ def fig_patterns_by_age(data, out_dir, width):
     labels = []
     for j, age in enumerate(ages):
         es = [e for e in data[age] if e['stats'] is not None]
-        movement, r_share = movement_folded(es)
+        base, star, r_share = movement_split(es)
         labels.append(f'{age} m.o. (n {len(es)}, R {r_share:.0f} %)')
-        for ax, vals in zip(axes, (support_pct(es), movement)):
-            ax.bar(np.arange(6) - 0.4 + w * (j + 0.5), vals, w * 0.9, color=AGE_COLORS[age], lw=0)
-    for ax, title, cats in ((axes[0], 'Support patterns', SUPPORT_SHORT), (axes[1], 'Movement patterns', MOVEMENT_TICKS)):
+        xs = np.arange(6) - 0.4 + w * (j + 0.5)
+        axes[0].bar(xs, support_pct(es), w * 0.9, color=AGE_COLORS[age], lw=0)
+        axes[1].bar(xs, base, w * 0.9, color=AGE_COLORS[age], lw=0)
+        if STAR:
+            hatched_bar(axes[1], xs, star, w * 0.9, AGE_COLORS[age], bottom=base)
+    for ax, title, cats in ((axes[0], 'Support patterns', SUPPORT_SHORT), (axes[1], 'Movement patterns', movement_ticks())):
         ax.set_title(title, fontweight='normal')
         ax.set_xticks(np.arange(6))
         ax.set_xticklabels(cats)
@@ -432,6 +543,9 @@ def fig_patterns_by_age(data, out_dir, width):
         ax.set_yticks([0, 50, 100])
     axes[0].set_ylabel('Rolls [%]')
     handles = [Rectangle((0, 0), 1, 1, color=AGE_COLORS[a]) for a in ages]
+    if STAR:
+        handles.append(star_handle(MUTED))
+        labels.append('hatched: CL leading (X*)')
     fig.legend(handles, labels, loc='upper center', ncol=2, bbox_to_anchor=(0.54, 1.0), handlelength=1.0,
                columnspacing=1.2)
     save(fig, out_dir, 'patterns_by_age')
@@ -508,17 +622,16 @@ def fig_individual(data, age, csv_path, out_dir, width):
                 continue
             ep += 1
             e = by_key.get((run, ep))
-            if e is None or e['stats'] is None:
+            if e is None or e['stats'] is None or e['stats']['R2_Limb_Failed']:
                 # Rolled, but too short to analyse (cropped at side lying) or rejected by the analysis.
                 pattern_cell(ax, j, y, left_of[run, ep], 'white')
                 ax.text(j + 0.5, y + 0.5, DOT, ha='center', va='center', fontsize=11, color=INK)
                 continue
             ext = e['stats']['Movement_Pattern_Ext']
-            letter = 'o' if ext == 'R' else ext.rstrip('*')
-            pattern_cell(ax, j, y, left_of[run, ep], PATTERN_COLORS[letter])
-            ax.text(j + 0.5, y + 0.52, letter, ha='center', va='center', fontsize=8.5, color=INK)
-            if ext.endswith('*'):
-                ax.plot([j + 0.38, j + 0.62], [y + 0.83, y + 0.83], color=INK, lw=0.8, solid_capstyle='butt')
+            # 30.10.2026 Labelled with the pattern itself: R instead of 'o', and the star of the
+            # CL-leading variants instead of an underline. The colour stays per base pattern.
+            pattern_cell(ax, j, y, left_of[run, ep], PATTERN_COLORS['o' if ext == 'R' else ext.rstrip('*')])
+            ax.text(j + 0.5, y + 0.52, ext, ha='center', va='center', fontsize=8.5, color=INK)
     # Key below the table, in the table's own units so its cells look like the table's.
     y = len(runs) + 1.5
     for x, left, label in ((0, True, 'rolled left'), (3.4, False, 'rolled right')):
@@ -532,8 +645,7 @@ def fig_individual(data, age, csv_path, out_dir, width):
     ax.text(0.5, y + 0.5, DOT, ha='center', va='center', fontsize=11, color=INK)
     ax.text(1.15, y + 0.5, 'rolled, not analysable', va='center', fontsize=7.5, color=MUTED)
     pattern_cell(ax, 3.4, y, True, PATTERN_COLORS['B'])
-    ax.text(3.9, y + 0.52, 'B', ha='center', va='center', fontsize=8.5, color=INK)
-    ax.plot([3.78, 4.02], [y + 0.83, y + 0.83], color=INK, lw=0.8, solid_capstyle='butt')
+    ax.text(3.9, y + 0.52, 'B*', ha='center', va='center', fontsize=8.5, color=INK)
     ax.text(4.55, y + 0.5, 'CL leading the trunk (B*, D*, E*, F*)', va='center', fontsize=7.5, color=MUTED)
     save(fig, out_dir, f'individual_patterns_age{age}')
 
@@ -566,13 +678,14 @@ def fig_velocities(data, out_dir, width):
     save(fig, out_dir, 'normalized_velocities')
 
 
-def fig_dt(data, out_dir, width, th, ages=(6, 9)):
+def fig_dt(data, out_dir, width, ages=(6, 9)):
     limbs = ['CL', 'CA', 'IL', 'IA']
     fig, axes = plt.subplots(len(ages), 4, figsize=(width, 1.5 * len(ages) + 0.5), sharex=True)
     fig.subplots_adjust(left=0.08, right=0.99, top=0.92, bottom=0.14, hspace=0.55, wspace=0.3)
     axes = np.atleast_2d(axes)
-    # The x range follows the window, so that +-th and Kobayashi's CL line stay inside it.
-    lim = max(300.0, 100.0 * np.ceil(2 * th / 100.0))
+    # The x range follows the band, so that +-Th stays inside it.
+    th_max = max(e['stats']['Th'] for age in ages for e in data[age] if e['stats'] is not None and not e['stats']['R2_Limb_Failed'])
+    lim = max(300.0, 100.0 * np.ceil(2 * th_max / 100.0))
     bins = np.arange(-lim, lim + 1, 20)
     for r, age in enumerate(ages):
         es = [e['stats'] for e in data[age] if e['stats'] is not None]
@@ -580,6 +693,7 @@ def fig_dt(data, out_dir, width, th, ages=(6, 9)):
             ax = axes[r, c]
             vs = np.array([s[f'T_{limb}'] - s['T_TR'] for s in es
                            if not (limb in ('IA', 'IL') and s[f'Stationary_{limb}'])])
+            th = es[0]['Th']  # 03.11.2026 the synchronous band, not the stationary window
             ax.axvspan(-th, th, color=BAND, lw=0)
             ax.hist(np.clip(vs, -lim + 0.1, lim - 0.1), bins=bins, color=LIMB_COLORS[limb], alpha=0.85, lw=0)
             #if limb == 'CL':
@@ -626,16 +740,25 @@ if __name__ == '__main__':
     # 24.10.2026 Kobayashi's own parameters (100 mm/s, 250 ms) were the default here.
     # 29.10.2026 Back to 300 mm/s and 83 ms (Kobayashi's, scaled to MIMo's 3x faster roll), the
     # defaults of kobayashi16.py and kobayashi16_boundary.py; pass 100/250 for Kobayashi's own.
-    parser.add_argument('--thresh', type=float, default=300.0, help="Stationary threshold [mm/s].")
-    parser.add_argument('--range', type=float, default=83.0, help="Th, half-width of the window around T_TR [ms].")
+    # 03.11.2026 Kobayashi's 100 mm/s / 250 ms again, fixed, as in kobayashi16.py; the synchronous
+    # band is --th, by default kobayashi16.DEFAULT_TH (10 % of the max dT at 6 and 9 months).
+    parser.add_argument('--thresh', type=float, default=100.0, help="Stationary threshold [mm/s].")
+    parser.add_argument('--range', type=float, default=250.0,
+                        help="T_H, half-width of the stationary window around T_TR [ms].")
+    parser.add_argument('--th', type=lambda v: v if v == 'auto' else float(v), default=k.DEFAULT_TH,
+                        help="Th, half-width of the synchronous band [ms]; 'auto' = 10 %% of the max |dT| per age.")
     # 29.10.2026 Kobayashi's limb R^2 check, on by default like in kobayashi16.py.
     parser.add_argument('--min_limb_r2', type=lambda v: None if v.lower() == 'none' else float(v),
                         default=k.MIN_LIMB_R2, help="R^2 <= this on a moving limb excludes the episode; 'none' = off.")
+    parser.add_argument('--no_star', action='store_true',
+                        help="Movement patterns: only Kobayashi's A-F, the CL-leading variants X* count as R.")
     args = parser.parse_args()
+    STAR = not args.no_star
     os.makedirs(args.out_dir, exist_ok=True)
     setup_style()
 
-    data = {age: analyse(path, age, args.thresh, args.range, args.min_limb_r2) for age, path in DEFAULT_SOURCES.items()}
+    data = {age: analyse(path, age, args.thresh, args.range, args.min_limb_r2, Th=args.th)
+            for age, path in DEFAULT_SOURCES.items()}
     age, run, ep = (int(v) for v in args.example.split(','))
     example = next(e for e in data[age] if e['run'] == run and e['ep'] == ep)
 
@@ -651,5 +774,5 @@ if __name__ == '__main__':
     for age, path in DEFAULT_SOURCES.items():
         fig_individual(data, age, path, args.out_dir, args.width)
     fig_velocities(data, args.out_dir, args.width)
-    fig_dt(data, args.out_dir, args.width, args.range)
+    fig_dt(data, args.out_dir, args.width)
     fig_timescale(data, args.out_dir, args.width)
