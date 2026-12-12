@@ -431,6 +431,93 @@ def test_age_curriculum_variance():
               str(record["skipped_rungs"]))
 
 
+def test_age_curriculum_target():
+    """ '--mgc_target' moves only the age it names and keeps the other at its flag.
+
+    05.12.2026 The curriculum used to move both ages together. With ``morph`` only the body grows
+    and the strength stays at '--physio_age'; with ``physio`` the reverse. ``both`` must be the
+    old behaviour exactly. The callback drives a recording stand-in for the VecEnv, so no
+    environment is built -- 'set_embodiment' itself is covered by the sections above.
+    """
+    print("\ntest_age_curriculum_target")
+    import tempfile
+
+    import yaml
+
+    from mimoEnv.envs.morphological_curriculum import RECORD_FILE, make_curriculum_callback
+
+    class RecordingEnv:
+        def __init__(self):
+            self.calls = []
+
+        def env_method(self, name, *args):
+            self.calls.append((name,) + tuple(args))
+
+    class RecordingLogger:
+        def __init__(self):
+            self.values = {}
+
+        def record(self, key, value):
+            self.values.setdefault(key, []).append(value)
+
+    def drive(save_dir=None, **flags):
+        """ Every swap the callback fires over a 1M-step run, at episode boundaries of 500. """
+        flags.setdefault("mgc_stages", None)
+        cb = make_curriculum_callback(argparse.Namespace(train_for=1_000_000, **flags),
+                                      save_dir=save_dir)
+        cb.verbose = 0
+        env, logger = RecordingEnv(), RecordingLogger()
+        # 'training_env'/'logger' are read-only properties of BaseCallback, backed by the model.
+        cb.model = argparse.Namespace(get_env=lambda: env, logger=logger)
+        for step in range(0, 1_000_000, 500):
+            cb.num_timesteps = step
+            age = cb._get_age_for_step(step)
+            if age != cb.current_age:
+                cb._apply_embodiment(age)
+        return env.calls, logger.values
+
+    both, _ = drive(mgc="growth", morph_age=9, physio_age=9)
+    check("the default target moves both ages together, as before",
+          [c[1:] for c in both] == [(a, a) for a in (1.0, 3.0, 6.0, 9.0)], str(both))
+    explicit, _ = drive(mgc="growth", mgc_target="both", morph_age=9, physio_age=9)
+    check("... and '--mgc_target=both' is that default", explicit == both)
+
+    physio, logged = drive(mgc="growth", mgc_target="physio", morph_age=9, physio_age=9)
+    check("'physio' grows only the strength: 9-month body, strength 1 -> 9",
+          [c[1:] for c in physio] == [(9.0, a) for a in (1.0, 3.0, 6.0, 9.0)], str(physio))
+    check("... and logs a flat body age beside the growing strength",
+          logged["curriculum/morph_age"] == [9.0] * 4
+          and logged["curriculum/physio_age"] == [1.0, 3.0, 6.0, 9.0])
+
+    morph, _ = drive(mgc="inverse", mgc_target="morph", morph_age=1, physio_age=6)
+    check("'morph' shrinks only the body under --mgc=inverse, strength fixed at --physio_age",
+          [c[1:] for c in morph] == [(a, 6.0) for a in (9.0, 6.0, 3.0, 1.0)], str(morph))
+
+    stochastic, _ = drive(mgc="stochastic", mgc_target="physio", mgc_stages=10, mgc_seed=2,
+                          morph_age=4.5, physio_age=9)
+    check("'stochastic' with 'physio' draws only strengths, at the fixed body",
+          all(c[1] == 4.5 for c in stochastic) and len({c[2] for c in stochastic}) > 1,
+          f"{len(stochastic)} swaps")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        drive(save_dir=tmp, mgc="growth", mgc_target="physio", morph_age=9, physio_age=9)
+        with open(os.path.join(tmp, RECORD_FILE)) as infile:
+            record = yaml.safe_load(infile)
+        check("mgc.yml names the target and the fixed age, and both ages per swap",
+              record["mgc_target"] == "physio" and record["fixed_morph_age"] == 9.0
+              and record["fixed_physio_age"] is None
+              and [(r["morph_age"], r["physio_age"]) for r in record["realised"]]
+              == [(9.0, a) for a in (1.0, 3.0, 6.0, 9.0)])
+
+    for bad, why in ((dict(mgc="none", mgc_target="physio"), "without a curriculum"),
+                     (dict(mgc="growth", mgc_target="strength"), "that is unknown")):
+        try:
+            make_curriculum_callback(argparse.Namespace(mgc_stages=None, **bad))
+            check(f"a target {why} raises", False, "it did not")
+        except ValueError:
+            check(f"a target {why} raises", True)
+
+
 def test_strip_textures():
     """ Dropping the textures must change the memory and nothing else.
 
@@ -682,7 +769,8 @@ def test_writes_no_files():
 SECTIONS = [
     'test_construction_matches_stored_scenes', 'test_set_embodiment_matches_stored_scenes',
     'test_fractional_ages', 'test_missing_limb_cut', 'test_missing_limb_ghost',
-    'test_age_curriculum_ladder', 'test_age_curriculum_variance', 'test_strip_textures',
+    'test_age_curriculum_ladder', 'test_age_curriculum_variance', 'test_age_curriculum_target',
+    'test_strip_textures',
     'test_slope', 'test_siegel_device', 'test_writes_no_files',
 ]
 

@@ -644,9 +644,10 @@ def fig_individual(data, age, csv_path, out_dir, width):
     pattern_cell(ax, 0, y, True, 'white')
     ax.text(0.5, y + 0.5, DOT, ha='center', va='center', fontsize=11, color=INK)
     ax.text(1.15, y + 0.5, 'rolled, not analysable', va='center', fontsize=7.5, color=MUTED)
-    pattern_cell(ax, 3.4, y, True, PATTERN_COLORS['B'])
-    ax.text(3.9, y + 0.52, 'B*', ha='center', va='center', fontsize=8.5, color=INK)
-    ax.text(4.55, y + 0.5, 'CL leading the trunk (B*, D*, E*, F*)', va='center', fontsize=7.5, color=MUTED)
+    if STAR:
+        pattern_cell(ax, 3.4, y, True, PATTERN_COLORS['B'])
+        ax.text(3.9, y + 0.52, 'B*', ha='center', va='center', fontsize=8.5, color=INK)
+        ax.text(4.55, y + 0.5, 'CL leading the trunk (B*, D*, E*, F*)', va='center', fontsize=7.5, color=MUTED)
     save(fig, out_dir, f'individual_patterns_age{age}')
 
 

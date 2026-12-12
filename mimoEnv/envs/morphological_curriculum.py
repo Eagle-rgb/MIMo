@@ -37,6 +37,16 @@ stored 'data.yml' carries the key at all (as 'none'), so the MGC has never produ
 At the 1M budget every sweep would have used, the two agree exactly anyway.
 """
 
+MGC_TARGETS = ("both", "morph", "physio")
+""" Which of the two ages the curriculum moves ('--mgc_target').
+
+05.12.2026 The curriculum used to move both ages together -- MIMo grew as a whole. ``morph`` grows
+only the body and keeps the strength at '--physio_age'; ``physio`` grows only the strength and
+keeps the body at '--morph_age' (e.g. a 9-month body whose strength grows 1 -> 9). That is the
+DCEE's dissociation applied to the curriculum. ``both`` is the old behaviour bit for bit, and is
+what a stored run without the key falls back to.
+"""
+
 RECORD_FILE = "mgc.yml"
 """ The curriculum's own record, written into the run directory next to 'data.yml'.
 
@@ -192,11 +202,20 @@ class _MorphologicalCurriculumBase(BaseCallback):
         record_path (str|None): Where to keep the :data:`RECORD_FILE`. ``None`` keeps none.
         record_meta (dict|None): The flags that produced this curriculum, written at the top of
             the record so it can be read without the run's 'data.yml'.
+        target (str): Which age the ladder moves, one of :data:`MGC_TARGETS`.
+        morph_age, physio_age (float): The fixed age of whichever one the ladder does *not*
+            move. Ignored for ``target='both'``.
     """
 
     def __init__(self, phase_steps: int = 250_000, stages=None, verbose: int = 1,
-                 record_path=None, record_meta=None, start=None, end=None):
+                 record_path=None, record_meta=None, start=None, end=None, target="both",
+                 morph_age=9.0, physio_age=9.0):
         super().__init__(verbose)
+        if target not in MGC_TARGETS:
+            raise ValueError(f"'--mgc_target' must be one of {MGC_TARGETS}, got '{target}'.")
+        self.target = target
+        self.fixed_morph_age = float(morph_age)
+        self.fixed_physio_age = float(physio_age)
         self.phase_steps = phase_steps
         self.ages = age_ladder(stages, start, end)
         self.current_age: float | None = None
@@ -238,17 +257,27 @@ class _MorphologicalCurriculumBase(BaseCallback):
                 self._apply_embodiment(new_age)
         return True
 
+    def embodiment_for_age(self, age: float) -> tuple[float, float]:
+        """ The ``(morph_age, physio_age)`` a rung at ``age`` sets, per :attr:`target`. """
+        morph = self.fixed_morph_age if self.target == "physio" else age
+        physio = self.fixed_physio_age if self.target == "morph" else age
+        return morph, physio
+
     def _apply_embodiment(self, age: float) -> None:
         self.current_age = age
+        morph, physio = self.embodiment_for_age(age)
         if self.verbose >= 1:
-            print(f"[MGC] Step {self.num_timesteps:,} -> set_embodiment({age:g}M)")
-        self.training_env.env_method("set_embodiment", age, age)
+            print(f"[MGC] Step {self.num_timesteps:,} -> set_embodiment(morph {morph:g}M, "
+                  f"physio {physio:g}M)")
+        self.training_env.env_method("set_embodiment", morph, physio)
         # 09.09.2026 Logged as well as printed. A four-rung ladder is legible in stdout; a
         # '--mgc_stages=30' one is not, and the age is the independent variable of the run --
         # it belongs in the event file next to the metrics it is supposed to explain. Recorded
         # under both names because 'set_embodiment' sets them together but need not forever.
-        self.logger.record("curriculum/morph_age", age)
-        self.logger.record("curriculum/physio_age", age)
+        # 05.12.2026 ... and since '--mgc_target' they no longer always are: the fixed one is
+        # logged too, as a flat line, so the event file says which age moved.
+        self.logger.record("curriculum/morph_age", morph)
+        self.logger.record("curriculum/physio_age", physio)
         self._note_swap(age)
 
     def _note_swap(self, age) -> None:
@@ -257,7 +286,9 @@ class _MorphologicalCurriculumBase(BaseCallback):
         Kept apart from '_apply_embodiment' so the record can be exercised without an env.
         """
         step = int(self.num_timesteps)
-        entry = {"step": step, "age": float(age)}
+        morph, physio = self.embodiment_for_age(age)
+        entry = {"step": step, "age": float(age), "morph_age": float(morph),
+                 "physio_age": float(physio)}
         rung = self._rung_for_step(step)
         if rung is not None:
             entry["rung"] = rung
@@ -289,9 +320,11 @@ class _ScheduledCurriculum(_MorphologicalCurriculumBase):
 
     def __init__(self, phase_steps: int = 250_000, stages=None, interval_cv: float = 0.0,
                  jump_cv: float = 0.0, seed: int = 0, verbose: int = 1, record_path=None,
-                 record_meta=None, start=None, end=None):
+                 record_meta=None, start=None, end=None, target="both", morph_age=9.0,
+                 physio_age=9.0):
         super().__init__(phase_steps=phase_steps, stages=stages, verbose=verbose,
-                         record_path=record_path, record_meta=record_meta, start=start, end=end)
+                         record_path=record_path, record_meta=record_meta, start=start, end=end,
+                         target=target, morph_age=morph_age, physio_age=physio_age)
         self.seed = seed
         # 'phase_steps * n' rather than the raw budget, so the mean rung is 'phase_steps' exactly
         # and the periodic case is the old integer arithmetic.
@@ -361,6 +394,17 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
     interval_cv = float(getattr(args, "mgc_interval_cv", 0.0) or 0.0)
     jump_cv = float(getattr(args, "mgc_jump_cv", 0.0) or 0.0)
     seed = int(getattr(args, "mgc_seed", 0) or 0)
+    # 05.12.2026 Which age the ladder moves; the other stays at its '--morph_age'/'--physio_age'.
+    target = getattr(args, "mgc_target", None) or "both"
+    if target not in MGC_TARGETS:
+        raise ValueError(f"'--mgc_target' must be one of {MGC_TARGETS}, got '{target}'.")
+    if target != "both" and args.mgc not in ("growth", "inverse", "stochastic"):
+        raise ValueError(f"'--mgc_target={target}' selects which age a curriculum moves and "
+                         f"needs '--mgc=growth|inverse|stochastic', got '--mgc={args.mgc}'.")
+    fixed_morph = getattr(args, "morph_age", None)
+    fixed_morph = 9.0 if fixed_morph is None else float(fixed_morph)
+    fixed_physio = getattr(args, "physio_age", None)
+    fixed_physio = 9.0 if fixed_physio is None else float(fixed_physio)
     # 20.10.2026 The range in days of age, so a run can cover exactly the window an infant was
     # measured over (Lampl 1993, Case 1: days 90-218). Unset is 1 -> 9 months, i.e. days 30-270.
     start_day = getattr(args, "mgc_start_day", None)
@@ -386,7 +430,9 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
     record_path = None if save_dir is None else os.path.join(save_dir, RECORD_FILE)
     meta = {"mgc": args.mgc, "mgc_stages": stages, "train_for": int(total_steps),
             "phase_steps": int(phase_steps), "mgc_interval_cv": interval_cv,
-            "mgc_jump_cv": jump_cv, "mgc_seed": seed,
+            "mgc_jump_cv": jump_cv, "mgc_seed": seed, "mgc_target": target,
+            "fixed_morph_age": fixed_morph if target == "physio" else None,
+            "fixed_physio_age": fixed_physio if target == "morph" else None,
             "mgc_start_day": None if start_day is None else float(start_day),
             "mgc_end_day": None if end_day is None else float(end_day),
             "days_per_month": DAYS_PER_MONTH}
@@ -395,26 +441,30 @@ def make_curriculum_callback(args, save_dir=None) -> _MorphologicalCurriculumBas
     # 'eval_rollover.py' and the 'RollOverEvalCallback' evaluate there. A growth ladder that ends
     # elsewhere therefore trains its last rung on one body and is scored on another.
     final = ladder[0] if args.mgc == "inverse" else ladder[-1]
+    # 05.12.2026 Only the age(s) the curriculum moves: the other one is the fixed age itself.
+    grown = {"both": ("morph_age", "physio_age"), "morph": ("morph_age",),
+             "physio": ("physio_age",)}[target]
     if args.mgc in ("growth", "inverse"):
-        for flag in ("morph_age", "physio_age"):
+        for flag in grown:
             fixed = getattr(args, flag, None)
             if fixed is not None and abs(float(fixed) - final) > 1e-9:
                 print(f"[MGC] WARNING: the curriculum ends at {final:g} months "
                       f"(day {final * DAYS_PER_MONTH:g}) but --{flag}={fixed:g}; evaluation "
                       f"and data.yml use --{flag}. Pass --{flag}={final:g} to match.")
 
+    embodiment = dict(target=target, morph_age=fixed_morph, physio_age=fixed_physio)
     if args.mgc == "growth":
         return MorphologicalGrowthCurriculum(phase_steps=phase_steps, stages=stages,
                                              interval_cv=interval_cv, jump_cv=jump_cv, seed=seed,
                                              record_path=record_path, record_meta=meta,
-                                             start=start, end=end)
+                                             start=start, end=end, **embodiment)
     elif args.mgc == "inverse":
         return InverseMorphologicalCurriculum(phase_steps=phase_steps, stages=stages,
                                               interval_cv=interval_cv, jump_cv=jump_cv, seed=seed,
                                               record_path=record_path, record_meta=meta,
-                                              start=start, end=end)
+                                              start=start, end=end, **embodiment)
     elif args.mgc == "stochastic":
         return StochasticAgeCurriculum(phase_steps=phase_steps, stages=stages, seed=seed,
                                        record_path=record_path, record_meta=meta,
-                                       start=start, end=end)
+                                       start=start, end=end, **embodiment)
     return None  # Baseline: no Callback

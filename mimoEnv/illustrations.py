@@ -901,6 +901,15 @@ An example is '251206_prone_linear_1e6_test'
                              "Default (unset): day 270, i.e. 9 months. Needs --mgc_stages. Set "
                              "--morph_age/--physio_age to the same age (days / 30), or evaluation "
                              "scores a body the curriculum never ended on.")
+    # 05.12.2026 The curriculum used to move both ages together. This lets it move only one, the
+    # other staying at its --morph_age/--physio_age: e.g. --mgc=growth --mgc_target=physio
+    # --morph_age=9 trains a 9-month body whose strength grows 1 -> 9.
+    parser.add_argument('--mgc_target', type=str, choices=['both', 'morph', 'physio'],
+                        default='both',
+                        help="Which age the --mgc curriculum moves: both (default, MIMo grows "
+                             "as a whole), morph (only the body; strength stays at "
+                             "--physio_age) or physio (only the strength; body stays at "
+                             "--morph_age).")
     parser.add_argument('--obs_noise', type=float,
                         default=0.0,
                         help="Introduces observation noise. Adds a normal distribution with stddev " \
@@ -1389,6 +1398,9 @@ An example is '251206_prone_linear_1e6_test'
         # None, i.e. 1 -> 9 months, which is what they used.
         'mgc_start_day': args.mgc_start_day,
         'mgc_end_day': args.mgc_end_day,
+        # 05.12.2026 Which age the curriculum moves. Stored runs carry no key and fall back to
+        # 'both', which is what they did.
+        'mgc_target': args.mgc_target,
         'headfree': True,  # this is just a reminder for me that all models going forward can freely move their head.
         'obs_noise': args.obs_noise,
         'proprio_params': proprio_params,

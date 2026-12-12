@@ -17,11 +17,11 @@ NUMBER_OF_RUNS=$2
 # date.
 today=$(date +%y-%m-%d)
 
-model_date="26-03-02"
+model_date="26-10-06"
 model_starting_position="supine"
-model_name="age_6"
+model_name="mgc_stages_20_metabolicpen34"
 
-if [ $NUMBER_OF_RUNS -ge ${#HOSTPREFIXES[@]} ]
+if [ $NUMBER_OF_RUNS -g ${#HOSTPREFIXES[@]} ]
 	then
 		echo "Error. Too many runs. Maximum ${#HOSTPREFIXES[@]} runs allowed."
 		return
@@ -35,8 +35,12 @@ for i in $(seq 0 $((NUMBER_OF_RUNS-1))); do
 		"conda activate mimo && "\
 		"cd MIMo && "\
 		"python mimoEnv/illustrations.py" \
-		"--train_for=1000000" \
-		"--save_every=1000000" \
+		"--train_for=250000" \
+		"--save_every=250000" \
+		"--mgc=none" \
+		"--morph_age=9" \
+		"--physio_age=9" \
+		"--save_model=mgc_stages_20_metabolicpen34_fewshot_9mo" \
 		"--roll_over_starting_position=${model_starting_position}" \
 		"--load_model=models/roll_over/${model_date}/${model_starting_position}/${model_date}_${model_starting_position}_${model_name}_run_${i}/model_1.zip" &
 done
