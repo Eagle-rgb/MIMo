@@ -46,7 +46,16 @@ is not a compounding operation::
     for age in ages:
         apply_growth(spec, age, path_scene=scene)
         model = spec.compile()
+
+Removing the head is not as simple as removing the arms or legs. We can simply call remove
+on the spec and MuJoCo does everything for us. The head, however, contains the very
+important vestibular site. Removing it removes the vestibular sensors. We therefore must
+rehome it onto the head's parent, i.e. the upper body.
 """
+
+KEEP_SITES = { 'head': ('vestibular',)}
+""" Sites that survive the removal of their body, rigidly re-homed onto
+its parent at qpos 0. """
 
 import numpy as np
 
@@ -82,6 +91,38 @@ def growth_params(path_scene, age, custom=None, version=None):
         version = get_version(path_scene)
     return get_growth_params(age, version, custom)
 
+def _rehome_site(spec, body, site_name) -> str:
+    """ Moves the site 'site_name' from its current parent 
+    one parent below in the body tree. For example: The vestibular
+    site with the 'head' parent is removed to the 'upper_body'.
+    
+    The site is added as a duplicate copy, suffixed with '__rehomed'.
+    All sensors in spec.sensor pointing to the old site are corrected
+    to point at the rehomed site. After calling this function, you can
+    safely remove the original site, without loosing the sensors
+    pointing to it.
+
+    Returns the suffixed name.
+    """
+    site = spec.site(site_name)
+    # Pose relative to the parent. In the case for the head, it is the
+    # head held stiff at qpos 0:
+    # pos = body.pos + R(body.quat) site.pos,
+    # quat = body.quat * site.quat
+    pos, quat = np.zeros(3), np.zeros(4)
+    mujoco.mju_rotVecQuat(pos, site.pos, body.quat)
+    pos += body.pos
+    mujoco.mju_mulQuat(quat, body.quat, site.quat)
+    tmp = site_name + '__rehomed'
+    body.parent.add_site(name=tmp, type=site.type, size=site.size, pos=pos,
+                         quat=quat, group=site.group, rgba=site.rgba)
+
+    for sensor in spec.sensors:
+        if sensor.objtype == mujoco.mjtObj.mjOBJ_SITE and \
+            sensor.objname == site_name:
+            sensor.objname = tmp
+
+    return tmp
 
 def remove_bodies(spec, names):
     """ Delete body subtrees from the spec, before it is compiled.
@@ -90,6 +131,9 @@ def remove_bodies(spec, names):
     actuators, the sensors, the contact pairs and exclusions -- which is why this reproduces
     ``mimoEnv/assets/roll_over/generate_amputated_scenes.py`` exactly. A dangling reference would
     raise at compile time, so there is nothing silent to get wrong here.
+
+    Bodies that have a site as a child that is in 'KEEP_SITES' are treated specially. The site
+    must be kept alive, therefore it is rehomed onto this body's parent.
 
     Arguments:
         spec (mujoco.MjSpec): The spec to modify, in place.
@@ -102,7 +146,17 @@ def remove_bodies(spec, names):
         body = spec.body(name)
         if body is None:
             raise KeyError(f"No body named {name!r} in {spec.modelname!r}.")
+        rehomed = [(_rehome_site(spec, body, s), s) for s in KEEP_SITES.get(name, ())]
+        # Also automatically removes the old site, if it was rehomed.
         spec.delete(body)
+        for tmp, original in rehomed:
+            # Rename the __rehomed site back to its original name. And of course also
+            # do not forget to make the sensors reference the original name again, instead
+            # of the temporary name.
+            spec.site(tmp).name = original
+            for sensor in spec.sensors:
+                if sensor.objname == tmp:
+                    sensor.objname = original
 
 
 def apply_growth(spec, morph_age, physio_age=None, path_scene=None,
@@ -282,6 +336,18 @@ def grow_spec(path_scene, morph_age, physio_age=None, remove=(),
               custom=None, scale_muscle_fmax=True):
     """ Parse a scene and return a spec with MIMo grown to the given ages.
 
+    Since 12.12.2026 (ability to remove MIMo's head), we first apply the growth
+    and then remove the bodies. This is because we need to place the vestibular
+    site where it is at. It is rooted in the head's body subtree and therefore
+    gets removed when the head is removed. We do not want to loose out on the
+    vestibular sense, so we add it where it would be, always assuming a stiff
+    head throughout the episodes.
+
+    Growing after removing the head and relocating the vestibular places if off
+    by around 12cm, because only after correctly positioning it, we would grow
+    the body. We must measure the location after growing the body and then place
+    it.
+
     Arguments:
         path_scene (str): Path to the MuJoCo scene.
         morph_age (float): Morphological (body) age in months.
@@ -294,11 +360,12 @@ def grow_spec(path_scene, morph_age, physio_age=None, remove=(),
         mujoco.MjSpec: The grown spec. Call ``.compile()`` for the model.
     """
     spec = mujoco.MjSpec.from_file(path_scene)
+    spec = apply_growth(spec, morph_age, physio_age, path_scene=path_scene,
+                        custom=custom, scale_muscle_fmax=scale_muscle_fmax)
     if remove:
         remove_bodies(spec, remove)
-    return apply_growth(spec, morph_age, physio_age, path_scene=path_scene,
-                        custom=custom, scale_muscle_fmax=scale_muscle_fmax)
 
+    return spec
 
 def grow_model(path_scene, morph_age, physio_age=None, remove=(),
                custom=None, scale_muscle_fmax=True):

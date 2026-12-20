@@ -373,7 +373,7 @@ consequence for runs saved from 08.09.2026 onward: continuing one that carries `
 
 ### 2.8 Missing limbs
 
-`--missing_limb` removes a limb — one of the four, a group shorthand, or any combination of them
+`--missing_limb` removes a limb or the head — one of the five, a group shorthand, or any combination of them
 (see "no longer a fixed vocabulary" below). `--missing_limb_mode` decides *how*, and the two modes
 are for different questions:
 
@@ -401,7 +401,7 @@ exactly, all of them (`spec_check.py:test_amputated_scenes`, `0.000e+00`), inclu
 **The consequence is that `--missing_limb` is no longer a fixed vocabulary.** The value goes
 through `parse_missing_limb`, which accepts
 
-* one of the four `LIMBS` — `left_arm`, `right_arm`, `left_leg`, `right_leg`;
+* one of the four `LIMBS` or the head — `left_arm`, `right_arm`, `left_leg`, `right_leg`, `head`;
 * one of the `LIMB_GROUPS` shorthands — `left_side`, `right_side`;
 * **any combination**, joined by `+` (or `,`): `--missing_limb=left_arm+right_leg`.
 
@@ -414,6 +414,18 @@ than the one asked for.
 
 `resolve_limb_bodies` is what turns any of those spellings into body names; index `MISSING_LIMBS`
 directly only when the value cannot have come from the CLI.
+
+**Removing the head requires extra work than just removing it from the spec.** The vestibular
+sensors `vestibular_acc` and `vestibular_gyro` are located on the `vestibular` site, which
+is a child in the body tree of `head` — removing the head removes the vestibular site along
+with it and the two vestibular sensors. Therefore, the vestibular site is rehomed to `upper_body`,
+the parent of `head`; the absolute position of the vestibular site is the same — confirmed by
+tests in `spec_check.py`. With this change, the order in which limbs are removed from the spec
+was changed: Previously, MIMo's limbs were first removed and then he was grown. This order
+ends up with the vestibular site at a different absolute position, because the growth moves it
+after rehoming it. Therefore, the order was swapped to first growing MIMo's body and then
+removing limbs. Regression tests confirm that this produces the same missing limbs specs
+as before.
 
 #### The reference set is history and does not grow
 

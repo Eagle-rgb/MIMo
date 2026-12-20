@@ -38,7 +38,7 @@ import numpy as np
 
 import mujoco
 
-from mimoGrowth.spec import apply_growth, grow_spec, growth_params
+from mimoGrowth.spec import apply_growth, grow_spec, growth_params, strip_textures
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRONE = os.path.join(REPO, "mimoEnv", "assets", "roll_over", "prone")
@@ -520,12 +520,193 @@ def test_spec_reuse():
           f"worst relative {worst_user:.2e}, against 1e-6 in the act files")
     check("a round trip back to the first age reproduces it", worst_fields == 0.0)
 
+def test_missing_head_vestibular():
+    """ Tests whether rehoming the vestibular site puts it back in the same global
+    location as it was before. 
+    This test is necessary, because it is easy to get the rehoming wrong. Rehoming
+    BEFORE growth and then growing places the vestibular sensor off, about 11.9 cm
+    at 9 months of age, measured.
+    Also, re-adding the site after deleting the old (without rehoming it) deletes
+    the sensors and re-adding it does not bring them back.
+    
+    The intact model is the reference with its head and eye joints held at 0.
+    Positions, velocities and accelerations of every shared joint are random.
+    'mj_inverse' takes qacc as given, so the accelerometer is a function of the
+    motion only -- under 'mj_forward' the headless body, 1.6 kg lighter, would
+    accelerate differently and differ for a correct reason.
+
+    Test 5 makes sure that the vestibular site sits at the same coordinates
+    in an intact model and one that misses the head under velocities / 
+    accelerations or translations.
+
+    In an undocumented test, we moved the vestibular site by 0.1mm up in z
+    direction. The xpos checks of test 5 then fail, confirming that they
+    actually test the right thing.
+    """
+    print("\ntest_missing_head_vestibular")
+
+    def build(morph, physio, remove=()):
+        spec = grow_spec(BASE, morph, physio, remove=remove)
+        spec = strip_textures(spec)
+        return spec.compile()  # model
+
+    def is_equal(arr1, arr2):
+        return all(np.abs(arr1 - arr2) < 1.0e-12)
+
+    # Is the head removed?
+    for morph, physio in [(9, 9), (1, 1), (4.5, 9), (2.3, 7.7)]:
+        label = f"({morph}, {physio})"
+        intact, headless = build(morph, physio), build(morph, physio, remove=('head',))
+
+        check(f"{label} head and eyes are gone",
+              all(mujoco.mj_name2id(headless, mujoco.mjtObj.mjOBJ_BODY, b) == -1
+                  for b in ("head", "left_eye", "right_eye")))
+
+        intact_joint_names = { intact.joint(j).name for j in range(intact.njnt) }
+        headless_joint_names = { headless.joint(j).name for j in range(headless.njnt) }
+        joint_name_difference = intact_joint_names - headless_joint_names
+
+        # We expect joints starting with "robot:left_eye_", "robot:right_eye_" and
+        # "robot:head_" to be missing.
+        def is_head_joint(joint_name):
+            return joint_name.startswith(("robot:left_eye_",
+                        "robot:right_eye_", "robot:head_"))
+        
+        expected_removed_joint_names = { name for name in intact_joint_names \
+                                        if is_head_joint(name) }
+
+        check(f"{label} expected removed joints are actual removed joint names",
+              joint_name_difference == expected_removed_joint_names)
+
+        # Test 3: Does the vestibular site sit on 'upper_body'?
+        site = headless.site("vestibular").id
+        site_parent_body_id = headless.site_bodyid[site]
+        check(f"{label} vestibular site is attached to upper_body",
+              headless.body(site_parent_body_id).name == "upper_body")
+
+        # Test 4: Do both vestibular sensors point to the site?
+        sensor_names = ["vestibular_acc", "vestibular_gyro"]
+
+        for name in sensor_names:
+            # Check that reference object type is a site.
+            sensor = headless.sensor(name)
+            ref_objtype = headless.sensor_objtype[sensor.id]
+            check(f"{label} sensor {name} is attached to a site",
+                  ref_objtype == mujoco.mjtObj.mjOBJ_SITE)
+
+            ref_objid = headless.sensor_objid[sensor.id]
+            check(f"{label} sensor {name} is attached to vestibular site",
+                  ref_objid == site)
+
+            address_headless = headless.sensor_adr[sensor.id]
+            address_intact = intact.sensor_adr[intact.sensor(name).id]
+
+            # Check that the address of the sensor in the intact
+            # model and in the missinghead model are the same.
+            check(f"{label} sensor {name} address matches in intact and "
+                  "the headless model.",
+                  address_headless == address_intact)
+
+        # Test 5: 
+
+        # Apply random joint rotations. All joints in MIMo are 1-dof hinges.
+        # Seed the random generator so this test is fully reproducible.
+        # Test 5 configurations.
+        # For the intact model, keep the head stiff. Iterate over the joints
+        # of the headless model, because the intact model will have all of
+        # them too. However, always get the id per-model. Do not only read it
+        # from the headless model and hope that it is the same in the intact
+        # model!
+        rng = np.random.default_rng(0)
+
+        for i in range(5):
+            data_intact = mujoco.MjData(intact)
+            data_headless = mujoco.MjData(headless)
+
+            for headless_jnt_id in range(headless.njnt):
+                jnt_type = headless.jnt_type[headless_jnt_id]
+                jnt_name = headless.joint(headless_jnt_id).name
+
+                if jnt_type == mujoco.mjtJoint.mjJNT_FREE:
+                    # 7 entries in qpos: First three are x, y, z coordinates
+                    # and last 4 is the rotation quaternion. We randomize them
+                    # by drawing from a N(0,1) distribution. For the quaternion,
+                    # we finish by normalizing it.
+                    jnt_qposlen = 7
+                    values = rng.normal(0, 1, size=(jnt_qposlen))
+                    values[3:] /= np.linalg.norm(values[3:])
+
+                    # Velocities and accelerations. Instead of 7 entries, the FREE
+                    # joint only has 6 entires for those.
+                    jnt_vellen = 6
+                else:
+                    # 1-dof limited hinge. Draw uniformly inside the hinge range.
+                    jnt_qposlen = 1
+                    jnt_range = headless.jnt_range[headless_jnt_id]
+                    values = rng.uniform(jnt_range[0], jnt_range[1], (jnt_qposlen,))
+                    jnt_vellen = 1
+
+                values_velocity = rng.normal(0, 1, size=(jnt_vellen,))
+                values_acc = rng.normal(0, 1, size=(jnt_vellen,))
+
+                for model, data in zip([headless, intact], [data_headless, data_intact]):
+                    jnt_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jnt_name)
+                    jnt_qposadr = model.jnt_qposadr[jnt_id]
+                    jnt_dofadr = model.jnt_dofadr[jnt_id]
+                    data.qpos[jnt_qposadr:jnt_qposadr+jnt_qposlen] = values
+                    data.qvel[jnt_dofadr:jnt_dofadr+jnt_vellen] = values_velocity
+                    data.qacc[jnt_dofadr:jnt_dofadr+jnt_vellen] = values_acc
+
+            # We need mj_inverse here, because mj_forward calculates the new
+            # accelerations. mj_inverse takes them as given. And the accelerations
+            # will not be the same: The headless MIMo has much less mass, resulting
+            # in more acceleration.
+            mujoco.mj_inverse(headless, data_headless)
+            mujoco.mj_inverse(intact, data_intact)
+
+            # id's so that we can access site_xpos / site_xmat.
+            site_intact_id = intact.site("vestibular").id
+            site_headless_id = headless.site("vestibular").id
+            xpos_intact = data_intact.site_xpos[site_intact_id]
+            xpos_headless = data_headless.site_xpos[site_headless_id]
+            xmat_intact = data_intact.site_xmat[site_intact_id]
+            xmat_headless = data_headless.site_xmat[site_headless_id]
+
+            check(f"{label} Test 5 Configuration {i+1}. Site xpos the same",
+                    is_equal(xpos_intact, xpos_headless),
+                    np.abs(xpos_intact - xpos_headless).max())
+
+            check(f"{label} Test 5 Configuration {i+1}. xmat of vestibular "
+                    "site matches after one application of forward dynamics",
+                    is_equal(xmat_intact, xmat_headless),
+                    np.abs(xmat_intact - xmat_headless).max())
+
+            # Check that sensors record identical values.
+            # First, record the values.
+            def get_sensor_data(model, data, sensor_name):
+                sensor_id = model.sensor(sensor_name).id
+                sensor_adr = model.sensor_adr[sensor_id]
+                sensor_dim = model.sensor_dim[sensor_id]
+                sensor_data = data.sensordata[sensor_adr:sensor_adr+sensor_dim]
+                return sensor_data
+
+            for sensor_name in sensor_names:
+                sensor_value_headless = \
+                    get_sensor_data(headless, data_headless, sensor_name)
+                sensor_value_intact = \
+                    get_sensor_data(intact, data_intact, sensor_name)
+
+                check(f"{label} Sensor {sensor_name} reads the same value.",
+                      is_equal(sensor_value_headless, sensor_value_intact),
+                      np.abs(sensor_value_headless - sensor_value_intact).max())
+
 
 SECTIONS = [
     'test_file_route_is_dead', 'test_equivalence_with_file_route', 'test_age_scenes',
     'test_age_pairs_are_independent', 'test_amputated_scenes', 'test_amputation_errors',
     'test_muscle_fmax', 'test_continuous_ages', 'test_kobayashi_sites',
     'test_schema_coverage', 'test_writes_no_files', 'test_spec_reuse',
+    'test_missing_head_vestibular',
 ]
 
 

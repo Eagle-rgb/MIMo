@@ -94,8 +94,9 @@ LIMBS = {
     'right_arm': 'right_upper_arm',
     'left_leg':  'left_upper_leg',
     'right_leg': 'right_upper_leg',
+    'head': 'head',
 }
-""" The four limbs '--missing_limb' can remove, and the body each subtree is rooted at.
+""" The four limbs and the head '--missing_limb' can remove, and the body each subtree is rooted at.
 
 The order is the canonical one: a combination is always spelled with its limbs in this order,
 so 'right_leg+left_arm' and 'left_arm+right_leg' name the same run.
