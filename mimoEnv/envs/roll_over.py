@@ -765,6 +765,9 @@ class MIMoRollOverEnv(MIMoEnv):
                 raise ValueError("'--missing_limb_mode=ghost' is not implemented for "
                                  "'--use_muscle': MuscleModel rewrites 'actuator_gear' every "
                                  "step. Use '--missing_limb_mode=cut'.")
+        # Do not allow gravity goal with missing head. This is not tested yet.
+        if missing_limb is not None and goal_function == 'gravity':
+            raise ValueError("'--missing_limb' (head) is not tested with gravity goal yet.")
         if ghost_obs not in ('rest', 'zero'):
             raise ValueError(f"'ghost_obs' must be 'rest' or 'zero', not {ghost_obs!r}.")
         if ghost_reference_samples < 1:

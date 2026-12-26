@@ -766,12 +766,128 @@ def test_writes_no_files():
     check("no file modified", not changed, ", ".join(os.path.basename(p) for p in changed[:5]))
 
 
+def test_headless_cut():
+    """ The head is cut, the vestibular sense survives it, and both survive an embodiment swap.
+
+    26.12.2026 The head is the one cut whose subtree carries a sense MIMo keeps: the
+    'vestibular' site sits on 'head', and 'mimoGrowth.spec.remove_bodies' re-homes it onto
+    'upper_body' before deleting the head (see 'KEEP_SITES'). 'spec_check.py
+    test_missing_head_vestibular' proves the re-homed site measures what the head-borne one did.
+    This section proves the *environment* carries that model: there are no stored head scenes,
+    so the reference is the spec route itself, 'grow_spec(..., remove=("head",))'.
+
+    Textures are stripped on both sides (physics-neutral, 'test_strip_textures'), which keeps
+    the section at one ~1.8 GB env at a time.
+    """
+    print("\ntest_headless_cut")
+    from mimoEnv.envs.roll_over import BASE_SCENE
+    from mimoGrowth.spec import grow_spec, strip_textures
+
+    def grown_reference(morph, physio):
+        spec = grow_spec(BASE_SCENE, morph, physio, remove=("head",))
+        strip_textures(spec)
+        return spec.compile()
+
+    def check_headless(env, morph, physio):
+        label = f"({morph}, {physio})"
+        model = env.model
+
+        # Test 1: the head and everything on it is gone. 46 actuators intact, minus the three
+        # neck actuators and three per eye.
+        for body in ("head", "left_eye", "right_eye"):
+            check(f"{label} no body {body!r}",
+                  mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body) == -1)
+        check(f"{label} action space shrank by the head's nine actuators",
+              env.action_space.shape == (37,), str(env.action_space.shape))
+
+        # Test 3: the live model is the one the spec route compiles to, every compared field,
+        # every site -- the re-homed 'vestibular' among them -- and the same sizes.
+        reference = grown_reference(morph, physio)
+        worst, where = 0.0, "-"
+        for field in FIELDS + ("site_pos", "site_quat", "site_bodyid"):
+            a, b = getattr(reference, field), getattr(model, field)
+            if a.shape != b.shape:
+                worst, where = float("inf"), f"{field} shape {a.shape} vs {b.shape}"
+                break
+            difference = float(np.max(np.abs(a - b))) if a.size else 0.0
+            if difference > worst:
+                worst, where = difference, field
+        sizes = (reference.nq, reference.nu, reference.nsensor)
+        live = (model.nq, model.nu, model.nsensor)
+        check(f"{label} env model is the grow_spec(remove=head) model",
+              worst == 0.0 and sizes == live,
+              f"worst {worst:.3e} ({where}), nq/nu/nsensor {live}"
+              + ("" if sizes == live else f" != {sizes}"))
+        site = model.site("vestibular")
+        check(f"{label} vestibular site sits on upper_body",
+              model.body(model.site_bodyid[site.id]).name == "upper_body")
+        site_pos = model.site_pos[site.id].copy()
+        del reference
+        gc.collect()
+
+        # Test 2: the observation is the two sensors, in this order. Directly after 'step' the
+        # observation and 'env.data' describe the same state (no 'mj_forward' in between,
+        # 'sensory_delay' 0). The steps are only there so the gyro is not ~0.
+        env.action_space.seed(0)
+        env.reset(seed=0)
+        for _ in range(20):
+            obs, *_ = env.step(env.action_space.sample())
+        sensors = np.concatenate([env.data.sensor("vestibular_acc").data,
+                                  env.data.sensor("vestibular_gyro").data])
+        vestibular = np.asarray(obs["vestibular"], dtype=np.float64)
+        check(f"{label} vestibular observation has shape (6,)", vestibular.shape == (6,),
+              str(vestibular.shape))
+        if vestibular.shape == (6,):
+            check(f"{label} vestibular observation is the acc and gyro sensors",
+                  np.array_equal(vestibular, sensors),
+                  f"max |obs - sensors| {np.max(np.abs(vestibular - sensors)):.3e}")
+        check(f"{label} MIMo is moving, so the comparison above means something",
+              np.linalg.norm(sensors[3:]) > 1e-3, f"|gyro| {np.linalg.norm(sensors[3:]):.3e}")
+        return site_pos
+
+    env = make_env(missing_limb="head", missing_limb_mode="cut", strip_textures=True)
+    site_9 = check_headless(env, 9, 9)
+
+    # Test 4: a swap rebuilds the model; the head must stay gone and the site must move with
+    # the new body. Local coordinates in 'upper_body', so the trunk length, not the posture.
+    env.set_embodiment(1, 3)
+    site_1 = check_headless(env, 1, 3)
+    check("the swap re-grew the re-homed site with the body",
+          not np.allclose(site_9, site_1), f"{site_9} -> {site_1}")
+    env.close()
+    del env
+    gc.collect()
+
+    # Test 5: the 'gravity' goal seeds its estimate from the accelerometer at reset, and a
+    # headless MIMo is not at rest there -- measured 20.12.2026, 2/40 supine resets at 1 month
+    # read prone. So the combination must raise, however the head is spelled.
+    for limb in ("head", "left_arm+head"):
+        try:
+            env = make_env(missing_limb=limb, missing_limb_mode="cut", goal_function="gravity",
+                           strip_textures=True)
+            env.close()
+            check(f"missing_limb={limb!r} with the gravity goal raises", False, "it did not")
+        except ValueError:
+            check(f"missing_limb={limb!r} with the gravity goal raises", True)
+        gc.collect()
+
+    # ...and only that combination: a cut arm seeds correctly (0/40 bad resets at every age).
+    try:
+        env = make_env(missing_limb="left_arm", missing_limb_mode="cut", goal_function="gravity",
+                       strip_textures=True)
+        env.close()
+        check("missing_limb='left_arm' with the gravity goal still builds", True)
+    except ValueError as error:
+        check("missing_limb='left_arm' with the gravity goal still builds", False, str(error))
+    gc.collect()
+
+
 SECTIONS = [
     'test_construction_matches_stored_scenes', 'test_set_embodiment_matches_stored_scenes',
     'test_fractional_ages', 'test_missing_limb_cut', 'test_missing_limb_ghost',
     'test_age_curriculum_ladder', 'test_age_curriculum_variance', 'test_age_curriculum_target',
     'test_strip_textures',
-    'test_slope', 'test_siegel_device', 'test_writes_no_files',
+    'test_slope', 'test_siegel_device', 'test_writes_no_files', 'test_headless_cut',
 ]
 
 
