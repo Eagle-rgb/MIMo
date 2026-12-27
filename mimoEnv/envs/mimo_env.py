@@ -22,8 +22,6 @@ from mimoVestibular.vestibular import SimpleVestibular, Vestibular
 from mimoProprioception.proprio import SimpleProprioception, Proprioception
 from mimoActuation.actuation import ActuationModel, SpringDamperModel
 import mimoEnv.utils as mimo_utils
-from mimoActuation.actuation_pc1 import SpringDamperModel_PC1
-from mimoActuation.actuation_stationary_limbs import SpringDamperModel_Stationary_Limbs
 
 SCENE_DIRECTORY = os.path.abspath(os.path.join(__file__, "..", "..", "assets"))
 """ Path to the scene directory.
@@ -179,15 +177,6 @@ DEFAULT_PROPRIOCEPTION_PARAMS = {
 :meta hide-value:
 """
 
-
-PROPRIOCEPTION_PARAMS_ONLY_QPOS = {
-    "components": ["position"],
-}
-""" Proprioception with only qpos parameters, i.e. only relative joint positions.
-
-:meta hide-value:
-"""
-
 DEFAULT_SIZE = 500
 """ Default window size for gym rendering functions.
 
@@ -338,11 +327,8 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
                  vestibular_params=None,
                  actuation_model=SpringDamperModel,
                  goals_in_observation=True,
-                 achieved_goal_in_observation=False,
-                 pca=None,
-                 done_active=False,
-                 freeze_leg=False,
-                 freeze_arm=False):
+                 achieved_goal_in_observation=True,
+                 done_active=False):
         utils.EzPickle.__init__(**locals())
 
         # self.fullpath = os.path.abspath(model_path)
@@ -379,14 +365,9 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         # Face emotions:
         self.facial_expressions = None
         self._head_material_id = None
-        self.observation_normalization_mean = None
-        self.observation_normalization_std = None
 
         # Currently a type, will be replaced with an instance during _initialize_simulation
         self.actuation_model = actuation_model
-        self.freeze_leg = freeze_leg
-        self.freeze_arm = freeze_arm
-        self.pca = pca
 
         self._initial_qpos = initial_qpos
         self.custom_measurements = custom_measurements
@@ -404,7 +385,7 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         self.model_spec = self._build_model_spec()
 
         # Load XML and initialize everything
-        super().__init__(self.model_path,
+        super().__init__(model_path,
                          frame_skip,
                          observation_space=None,
                          render_mode=render_mode,
@@ -469,21 +450,12 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         """ Called upon construction and when hot-swapping embodiments. """
         self.actuation_model.initialize()
         self._env_setup()
-        self._set_observation_space()
         self.goal = self.sample_goal()
-        self.observations = []
+        self._set_observation_space()
         
     def _initialize_simulation(self,):
         super()._initialize_simulation()
-
-        from importlib.metadata import version
-        GYMNASIUM_MAJOR_VERSION = int(version('gymnasium')[0])
-        print(f"Using gymnasium major version {GYMNASIUM_MAJOR_VERSION}.")
-
-        # In gymnasium version 1.3.0, we must initialize model and data like this and
-        # _initialize_simulation expects us to return them as a tuple. I perform
-        # this check by just checking for major version >= 1
-        #if GYMNASIUM_MAJOR_VERSION > 0:
+        
         self.model = self.compile_model()
         self.data = mujoco.MjData(self.model)
 
@@ -505,14 +477,8 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         # Set qpos:
         self._set_initial_position(self._initial_qpos)
 
-        if self.freeze_leg or self.freeze_arm and self.actuation_model == SpringDamperModel:
-            self.actuation_model = SpringDamperModel_Stationary_Limbs(self, self.mimo_actuators, self.freeze_arm, self.freeze_leg)
-        elif self.actuation_model == SpringDamperModel_PC1:
-            self.actuation_model = SpringDamperModel_PC1(self, self.mimo_actuators, self.pca)
-        else:
-            self.actuation_model = self.actuation_model(self, self.mimo_actuators)
+        self.actuation_model = self.actuation_model(self, self.mimo_actuators)
 
-        # if GYMNASIUM_MAJOR_VERSION > 0:
         return self.model, self.data
 
     @property
@@ -559,35 +525,37 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
     def _set_observation_space(self):
         """ Sets the observation space attribute.
 
-        Calls the getter functions for each obs, i.e. 'get_proprio_obs()' and sets
-        the gymnasium spaces shape using that observation shape. Avoids calling '_get_obs()',
-        because there we already want to get a 'desired_goal', but this may only be available after
-        we know the observation space shape. For example, in GCRL, the 'desired_goal' might
-        be of shape the same as the observation and thus needs to know the space of the
-        observation. This is a classical 'Henne und Ei' problem.
+        Reads the shapes from the individual getters, e.g. 'get_proprio_obs()'.
+        We avoid '_get_obs()', because with a sensory delay it needs the observation
+        history, which is only created at the end of this function.
+
+        Requires 'self.goal' to be set, because the goal space takes its shape
+        from it. 'initialize()' therefore calls 'sample_goal()' first.
         """
         # Observation spaces
+        spaces_dict = { }
         if self.proprio_params is not None:
             obs = self.get_proprio_obs()
-            print(f"Proprioception shape: {obs.shape}.")
-            spaces_dict = {
-                "observation": spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float64)
-            }
-        else: spaces_dict = { }
+            spaces_dict["observation"] =\
+                spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float64)
         if self.touch:
             obs = self.get_touch_obs().ravel()
-            print(f"Using touch. Touch shape: {obs.shape}.")
-            spaces_dict["touch"] = spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float32)
+            spaces_dict["touch"] =\
+                spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float32)
         if self.vision:
             obs = self.get_vision_obs()
             for sensor in self.vision_params:
-                spaces_dict[sensor] = spaces.Box(0, 255, shape=obs[sensor].shape, dtype=np.uint8)
+                spaces_dict[sensor] =\
+                    spaces.Box(0, 255, shape=obs[sensor].shape, dtype=np.uint8)
         if self.vestibular:
             obs = self.get_vestibular_obs()
-            print(f"Using vestibular. Vestibular shape: {obs.shape}.")
-            spaces_dict["vestibular"] = spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float64)
+            spaces_dict["vestibular"] =\
+                spaces.Box(-np.inf, np.inf, shape=obs.shape, dtype=np.float64)
         if self.goals_in_observation:
-            goal_space = self.get_goal_space(spaces_dict)
+            goal_space = spaces.Box(
+                # np.shape(self.goal) instead of self.goal.shape, to allow
+                # for scalar goals that do not have a .shape attribute.
+                -np.inf, np.inf, shape=np.shape(self.goal), dtype=np.float64)
             spaces_dict["desired_goal"] = goal_space
             if self.achieved_goal_in_observation:
                 spaces_dict["achieved_goal"] = goal_space
@@ -816,7 +784,6 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
 
         terminated, truncated = self._is_done(achieved_goal, self.goal, info)
         reward = self.compute_reward(achieved_goal, self.goal, info)
-
         return obs, reward, terminated, truncated, info
 
     def _step_callback(self):
@@ -855,19 +822,14 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         if self.motor_delay > 0:
             self._reset_action_history()
 
-    def get_proprio_obs(self, sparse=False):
+    def get_proprio_obs(self):
         """ Collects and returns the outputs of the proprioceptive system.
 
         Override this function if you want to make some simple post-processing!
 
-        Parmeters:
-            sparse (bool): Return only relative joint qpos as proprioception observation.
-
         Returns:
             numpy.ndarray: A numpy array containing the proprioceptive output.
         """
-        if sparse:
-            return self.proprioception.get_sparse_proprioception_obs()
         return self.proprioception.get_proprioception_obs()
 
     def get_touch_obs(self):
@@ -903,34 +865,24 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         """
         vestibular_obs = self.vestibular.get_vestibular_obs()
         return vestibular_obs
-    
-    def get_desired_goal_obs(self):
-        """ Returns the desired goal observation. """
-        raise NotImplementedError
 
-    def _get_obs(self, without_goals=False, sparse_proprio=False):
+    def _get_obs(self):
         """Returns the observation.
 
         This function should return all simulation outputs relevant to whatever learning algorithm you wish to use. We
         always return proprioceptive information in the 'observation' entry, and this information always includes
         relative joint positions. Other sensory modalities get their own entries, if they are enabled. If
-        :attr:`.goals_in_observation` is set to ``True``, the achieved and desired goal are also included.
-
-        Parameters:
-            without_goal (bool): Specify to 'True' if you want to leave out goals in observation even if
-                'self.goals_in_observation' is set.
+        :attr:`.goals_in_observation` is set to ``True``, the desired goal is also included and if additionally
+        :attr:`.achieved_goal_in_observation` is set, the achieved goal is also included.
 
         Returns:
             Dict: A dictionary containing simulation outputs with separate entries for each sensor modality.
         """
+        observation_dict = { }
         # robot proprioception:
         if self.proprio_params:
-            proprio_obs = self.get_proprio_obs(sparse_proprio)
-            observation_dict = {
-                "observation": proprio_obs,
-            }
-        else:
-            observation_dict = { }
+            proprio_obs = self.get_proprio_obs()
+            observation_dict["observation"] = proprio_obs
         # robot touch sensors:
         if self.touch:
             touch_obs = self.get_touch_obs().ravel()
@@ -945,21 +897,11 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
             vestibular_obs = self.get_vestibular_obs()
             observation_dict["vestibular"] = vestibular_obs
 
-        # Apply observation normalization.
-        if self.observation_normalization_mean is not None:
-            keys = observation_dict.keys()
-
-            for key in keys:
-                if key not in self.observation_normalization_mean:
-                    continue
-
-                observation_dict[key] = (observation_dict[key] - self.observation_normalization_mean[key]) / self.observation_normalization_std[key]
-
-        if not without_goals and self.goals_in_observation:
+        if self.goals_in_observation:
             if self.achieved_goal_in_observation:
                 achieved_goal = self.get_achieved_goal()
-                observation_dict["achieved_goal"] = achieved_goal
-            observation_dict["desired_goal"] = self.get_desired_goal_obs()
+                observation_dict["achieved_goal"] = copy.deepcopy(achieved_goal)
+            observation_dict["desired_goal"] = copy.deepcopy(self.goal)
 
         if self.sensory_delay == 0:
             return observation_dict
@@ -981,9 +923,8 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
         # was a step of episode n. Now a deque of length d+1, emptied in 'reset': the reset
         # observation o_0 is returned for steps 0..d, then o_{t-d}.
         #
-        # 'desired_goal' is NOT delayed. It is the task MIMo is given, not something he senses,
-        # and a delayed copy would hand him the previous episode's goal for the first d steps under
-        # --goal_low/--goal_high. 'achieved_goal' IS delayed: it stands for MIMo's own estimate of
+        # 'desired_goal' is NOT delayed. It is the task MIMo is given, not something he senses.
+        # 'achieved_goal' IS delayed: it stands for MIMo's own estimate of
         # his posture, and he can only know that through his (delayed) senses.
         #
         # Copies, because a sensor getter returning a view of a buffer it overwrites would
@@ -1070,13 +1011,12 @@ class MIMoEnv(MujocoEnv, utils.EzPickle):
             Dict: The observations after reset.
         """
         raise NotImplementedError
-        
-    def get_goal_space(self, spaces_dict):
-        """ Should return the goal space. """
-        raise NotImplementedError
 
     def sample_goal(self):
-        """ Should sample a new goal and return it.
+        """ Should sample a new goal and return it. May not rely on
+        'self.observation_space', because 'sample_goal' is called
+        prior to initializing the observation space, because the
+        goal shape is taken from the sampled goal.
 
         Returns:
             object: The desired end state.

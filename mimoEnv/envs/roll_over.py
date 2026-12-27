@@ -780,7 +780,6 @@ class MIMoRollOverEnv(MIMoEnv):
         # The values measured on the intact body at rest, for the masked channels. 'None' means
         # "not measured yet" or "ghost_obs='zero'".
         self._ghost_reference = None
-        self._ghost_sparse_reference = None
         # 'initialize()' runs for the first time from inside 'super().__init__()', where
         # 'init_position' does not exist yet and 'reset_model()' is therefore impossible. The
         # ghost is deferred on that first pass; '_bootstrap_ghost_limb' catches up as soon as
@@ -792,7 +791,6 @@ class MIMoRollOverEnv(MIMoEnv):
         # Indizes in der Proprioception-Observation, die auf konstant 0 gezogen werden.
         # 'None' heisst "kein Ghost" und ist der Zustand jedes gespeicherten Laufs.
         self._ghost_proprio_mask = None
-        self._ghost_sparse_mask = None
 
         # 08.09.2026 Any age the growth functions cover, not only the four that had a
         # pre-generated scene. 'AGES' survives as the discrete set the stored runs and the
@@ -894,9 +892,6 @@ class MIMoRollOverEnv(MIMoEnv):
                          goals_in_observation=True,
                          done_active=done_active,
                          achieved_goal_in_observation=achieved_goal_in_observation,
-                         pca=pca,
-                         freeze_arm=freeze_arm,
-                         freeze_leg=freeze_leg,
                          **kwargs)
 
         self.init_position=self.data.qpos.copy()
@@ -1112,7 +1107,6 @@ class MIMoRollOverEnv(MIMoEnv):
         """
         if not self._ghost_active:
             self._ghost_proprio_mask = None
-            self._ghost_sparse_mask = None
             return
 
         # Resolve the ids here rather than waiting for '_apply_ghost_limb': the mask is built
@@ -1167,8 +1161,6 @@ class MIMoRollOverEnv(MIMoEnv):
             offset += width
 
         self._ghost_proprio_mask = mask
-        self._ghost_sparse_mask = np.asarray(
-            [name in ghost_joint_names for name in proprio.joint_names], dtype=bool)
 
     def _bootstrap_ghost_limb(self):
         """ Apply the ghost once the constructor has set 'init_position'.
@@ -1237,7 +1229,6 @@ class MIMoRollOverEnv(MIMoEnv):
         """
         if not self._ghost_active or self.ghost_obs != 'rest':
             self._ghost_reference = None
-            self._ghost_sparse_reference = None
             return
         if self._ghost_reference is not None:
             return
@@ -1250,17 +1241,13 @@ class MIMoRollOverEnv(MIMoEnv):
         self.np_random.bit_generator.state = \
             np.random.default_rng(GHOST_REFERENCE_SEED).bit_generator.state
         try:
-            full, sparse = [], []
+            full = []
             for _ in range(self.ghost_reference_samples):
                 self.reset_model()
                 full.append(np.asarray(self.proprioception.get_proprioception_obs(),
                                        dtype=np.float64)[self._ghost_proprio_mask])
-                sparse.append(np.asarray(self.proprioception.get_sparse_proprioception_obs(),
-                                         dtype=np.float64)[self._ghost_sparse_mask])
             full = np.asarray(full, dtype=np.float64)
-            sparse = np.asarray(sparse, dtype=np.float64)
             self._ghost_reference = full.mean(axis=0)
-            self._ghost_sparse_reference = sparse.mean(axis=0)
             if self._ghost_reference.size == 0:
                 raise RuntimeError("The ghost mask is empty -- nothing would be replaced.")
             spread = full.std(axis=0)
@@ -1273,7 +1260,7 @@ class MIMoRollOverEnv(MIMoEnv):
             self.isr = saved_isr
             self.np_random.bit_generator.state = rng_state
 
-    def get_proprio_obs(self, sparse=False):
+    def get_proprio_obs(self):
         """ Proprioception, with a constant value for a ghost limb.
 
         The limb is physically gone, so it must not report anything current: the masked
@@ -1284,11 +1271,11 @@ class MIMoRollOverEnv(MIMoEnv):
 
         Masked before observation normalisation, i.e. at the sensor level.
         """
-        obs = super().get_proprio_obs(sparse)
-        mask = self._ghost_sparse_mask if sparse else self._ghost_proprio_mask
+        obs = super().get_proprio_obs()
+        mask = self._ghost_proprio_mask
         if mask is None or obs.shape[0] != mask.shape[0]:
             return obs
-        reference = self._ghost_sparse_reference if sparse else self._ghost_reference
+        reference = self._ghost_reference
         obs = obs.copy()
         # 'reference is None' means ghost_obs='zero'; during the reference measurement itself it
         # is None too, but '_measure_ghost_reference' reads past the module there anyway.
@@ -1794,18 +1781,6 @@ class MIMoRollOverEnv(MIMoEnv):
         self._g_site_time = None
 
         return self._get_obs()
-    
-    def get_goal_space(self, obs_space):
-        """ The goal space.
-
-        A flat Box of shape ('goal_dim',): (1,) for 'cos', (2,) for 'gravity'. Flatness is what
-        HerReplayBuffer needs -- it relabels by writing into an array, and SB3 cannot take a
-        nested dict as a goal space.
-        """
-        return spaces.Box(-np.inf, np.inf, shape=(self.goal_dim,), dtype=np.float64)
-
-    def get_desired_goal_obs(self):
-        return self.goal
 
     def sample_goal(self):
         """ Returns the goal rotation.

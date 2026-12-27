@@ -445,8 +445,7 @@ redundant for *running* anything. It is kept as the reference the checks compare
 output is gitignored, and running it is optional. Do not extend it: a new limb is an entry in
 `LIMBS` (or `LIMB_GROUPS`) and nothing else.
 
-`--missing_limb` does not combine with `--touch`, and `--missing_limb_mode=cut` does not combine
-with `--freeze_arm`/`--freeze_leg`; both raise.
+`--missing_limb` does not combine with `--touch`; it raises.
 
 ### 2.9 The floor
 
@@ -1334,18 +1333,6 @@ regardless of goal function. The guard was vacuous once the metric became a sum,
 code that would install it is commented out (`illustrations.py:864`). The flag parses and is
 ignored.
 
-### `--freeze_arm` / `--freeze_leg` and operator precedence
-
-`mimo_env.py:436` reads
-
-```python
-if self.freeze_leg or self.freeze_arm and self.actuation_model == SpringDamperModel:
-```
-
-which parses as `freeze_leg or (freeze_arm and model == SpringDamperModel)`. So `--freeze_leg`
-substitutes `SpringDamperModel_Stationary_Limbs` regardless of the configured actuation model —
-including with `--use_muscle`, where the muscle model is dropped without a word.
-
 ### Off-policy `--load_model` loses the TensorBoard log
 
 `illustrations.py:921` loads off-policy models with `RL.load(load_model, env, buffer_size=…)` and
@@ -1422,7 +1409,6 @@ purpose. "yaml" marks the flags that round-trip through `data.yml` (§7).
 | `--floor_softness`, `--floor_friction`, `--floor_solimp_width` | float, `None` | ✓ | §2.9; `None` = the floor the scenes compile |
 | `--slope` | float, `0` | ✓ | incline of the floor in degrees, −90…90; positive rises towards MIMo's left. Implemented as a tilt of gravity, so ρ is measured against the floor normal |
 | `--seatback_angle`, `--base_angle` | float, `None` | ✓ | the two-panel device of Siegel et al. (2024), `mimoEnv/siegel_device.py`; `None`/`None` = no device. Supine and `cos` only; ρ becomes the roll about the body's own long axis |
-| `--freeze_arm`, `--freeze_leg` | flag | ✓ | substitutes `SpringDamperModel_Stationary_Limbs` (see §8) |
 | `--isr` | flag | ✓ | Initial State Randomization, off at 75 % of training |
 | `--mgc` | choice `growth\|inverse\|stochastic\|none`, default `none` | ✓ | morphological growth curriculum (§2.7) |
 | `--mgc_stages` | int, `None` | ✓ | ages in the ladder; unset = `[1,3,6,9]` at 250k each. A value divides the same 1M budget (§2.7) |
@@ -1436,7 +1422,6 @@ purpose. "yaml" marks the flags that round-trip through `data.yml` (§7).
 | `--touch` | flag, `False` | ✓ | enables `TOUCH_PARAMS` from `roll_over.py:44` |
 | `--achieved_goal_in_observation` | flag, `False` | ✓ | forced on by `--her` |
 | `--obs_noise` | float, `0.0` | ✓ | N(0, σ) on every key except the goals, clipped to the space |
-| `--obs_norm` | flag, `False` | ✓ | loads `mimoEnv/envs/normalization/obs_stats_*.npz` |
 
 ### Reward and goal
 

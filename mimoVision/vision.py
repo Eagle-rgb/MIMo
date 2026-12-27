@@ -115,6 +115,7 @@ class SimpleVision(Vision):
         old_mode = self.env.render_mode
         old_cam_name = self.env.camera_name
         old_cam_id = self.env.camera_id
+        old_renderer_cam_id = self.env.mujoco_renderer.camera_id
 
         # Ensure that viewer is initialized
         if not self.env.mujoco_renderer._viewers.get("rgb_array"):
@@ -129,6 +130,9 @@ class SimpleVision(Vision):
         imgs = {}
         for camera in self.camera_parameters:
             self.env.camera_name = camera
+            # Since gymnasium 1.0.0 'env.render()' ignores the camera attributes of the environment and uses the camera
+            # of the renderer. The id is looked up every time, because the environment may have swapped its model.
+            self.env.mujoco_renderer.camera_id = self.env.model.camera(camera).id
             rgb_viewer.viewport = self._viewports[camera]
             img = self.env.render()
             if self._acuity_functions[camera] is not None: # Apply age-dependent visual acuity
@@ -141,6 +145,7 @@ class SimpleVision(Vision):
         self.env.render_mode = old_mode
         self.env.camera_name = old_cam_name
         self.env.camera_id = old_cam_id
+        self.env.mujoco_renderer.camera_id = old_renderer_cam_id
         rgb_viewer.viewport = old_viewport
 
         return imgs

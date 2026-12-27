@@ -82,7 +82,7 @@ def benchmark(configurations, output_file):
         env = gym.make(env_name, **config_dict)
         _ = env.reset()
 
-        dt = env.dt
+        dt = env.unwrapped.dt
 
         max_steps = math.floor(sim_time / dt)
 

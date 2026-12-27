@@ -28,7 +28,7 @@ import cv2
 
 import mimoEnv
 from mimoEnv.envs.mimo_env import MIMoEnv
-from mimoEnv.envs.mimo_env import DEFAULT_PROPRIOCEPTION_PARAMS, PROPRIOCEPTION_PARAMS_ONLY_QPOS, DEFAULT_VISION_PARAMS
+from mimoEnv.envs.mimo_env import DEFAULT_PROPRIOCEPTION_PARAMS, DEFAULT_VISION_PARAMS
 from mimoActuation.actuation import SpringDamperModel
 from mimoActuation.muscle import MuscleModel
 from mimoEnv.envs.mimo_env import SCENE_DIRECTORY
@@ -337,60 +337,6 @@ def train(model, train_for, save_every, save_dir, isr, argparse_args, save_inter
                     callback=callbacks)
 
         model.save(os.path.join(save_dir, "model_" + str(counter)))
-
-
-def load_observation_normalization_dict(obs):
-    """ Loads the dictionary containing values for obseration normalization.
-    Returns 'None' on error. Requires 'obs' as parameter to check for matching
-    dimensions. If dimensions missmatch, returns 'None' aswell.
-    Else returns tuple mean_dict and std_dict.
-    """
-    # The location of the normalization data. The files are created on
-    # 01.02.2026.
-    path = os.path.join('.', 'mimoEnv', 'envs', 'normalization')
-    mean_dict = {}
-    std_dict = {}
-
-    for key in ["observation", "touch", "vestibular"]:
-        if key not in obs:
-            continue
-
-        try:
-            data = np.load(os.path.join(path, f"obs_stats_{key}.npz"))
-        except:
-            print(f"Could not load normalization files. Could not find "\
-                  f"normalization file for key {key}.")
-            return None, None
-        
-        try:
-            mean_dict[key] = data['mean']
-            std_dict[key] = data['std']
-
-            # Fix very small values for std to prevent divide by zeros.
-            std_dict[key][abs(std_dict[key]) < 1e-6] = 1.0
-
-            # Check dimensions.
-            dim_mean = mean_dict[key].shape[0]
-            dim_std = std_dict[key].shape[0]
-
-            obs_shape = obs[key].shape[0]
-
-            if obs_shape != dim_mean:
-                print(f"Dimension mismatch of mean statistic for observation {key}. "\
-                      f"Expected shape: {obs_shape}, Actual shape: {dim_mean}.")
-                return None, None
-            
-            if obs_shape != dim_std:
-                print(f"Dimension mismatch of std statistic for observation {key}. "\
-                      f"Expected shape: {obs_shape}, Actual shape: {dim_std}.")
-                return None, None
-        except:
-            print(f"Observation normalization: Something went wrong...")
-            return None, None
-
-    print("Successfully loaded observation normalization.")
-    return mean_dict, std_dict
-
 
 
 def parse_proprio(proprio_args_string: str):
@@ -761,8 +707,6 @@ An example is '251206_prone_linear_1e6_test'
     parser.add_argument('--base_angle', default=None, type=float, required=False,
                         help="Like --seatback_angle, for the panel under the legs (the paper "
                              "used 0 with a 0 seatback and 15 otherwise).")
-    parser.add_argument('--obs_norm', action='store_true', default=False,
-                        help="Use observation normalization.")
     parser.add_argument('--touch', action='store_true', default=False,
                         help="Use touch observation")
     parser.add_argument('--achieved_goal_in_observation', action='store_true', default=False)
@@ -774,10 +718,6 @@ An example is '251206_prone_linear_1e6_test'
                              "--pen_factor still applies; note cost() is <= 1/n_channels, so the "
                              "same factor gives a ~2100x smaller penalty. Off by default: every "
                              "stored run trained against the flat penalty.")
-    parser.add_argument('--freeze_leg', default=False, action='store_true', required=False,
-                        help="Freezes leg.")
-    parser.add_argument('--freeze_arm', default=False, action='store_true', required=False,
-                        help="Freezes arm.")
     parser.add_argument('--missing_limb', default=None, type=missing_limb_arg, required=False,
                         metavar='LIMB[+LIMB...]',
                         help="Train MIMo with limbs missing. One limb (%s), a group "
@@ -955,14 +895,11 @@ An example is '251206_prone_linear_1e6_test'
     pbrs = args.pbrs
     pbrs_w = args.pbrs_w
     isr = args.isr
-    observation_normalization = args.obs_norm
     touch = args.touch
     achieved_goal_in_observation=args.achieved_goal_in_observation
     pen_factor = args.pen_factor
     pen_metabolic = args.pen_metabolic
     goal_function = args.goal_achievement_function
-    freeze_arm = args.freeze_arm
-    freeze_leg = args.freeze_leg
     missing_limb = args.missing_limb
     missing_limb_mode = args.missing_limb_mode
     ghost_obs = args.ghost_obs
@@ -1070,9 +1007,6 @@ An example is '251206_prone_linear_1e6_test'
         else:
             proprio_params["components"] = parse_proprio(args.proprio_config)
 
-    if freeze_arm or freeze_leg:
-        print("Warning! Some limbs are frozen.")
-
     actuation_model = MuscleModel if use_muscle else SpringDamperModel
 
     if algorithm == 'PPO':
@@ -1149,8 +1083,6 @@ An example is '251206_prone_linear_1e6_test'
             gravity_goal_eps=args.gravity_goal_eps,
             gravity_reference_samples=args.gravity_reference_samples,
             goal_tolerance=args.goal_tolerance,
-            freeze_leg=freeze_leg,
-            freeze_arm=freeze_arm,
             missing_limb=missing_limb,
             missing_limb_mode=missing_limb_mode,
             ghost_obs=ghost_obs,
@@ -1192,12 +1124,6 @@ An example is '251206_prone_linear_1e6_test'
     if args.obs_noise > 0.0:
         env = GaussianNoiseObsWrapper(env, noise_std=args.obs_noise,
                                       target_keys=[key for key in obs.keys() if key not in ['achieved_goal', 'desired_goal']])
-
-    if observation_normalization:
-        mean_dict, std_dict = load_observation_normalization_dict(obs)
-        if mean_dict:
-            env.observation_normalization_mean = mean_dict
-            env.observation_normalization_std = std_dict
 
     # 13.09.2026 The PPO update-size knobs. Only what was actually passed goes in, so an
     # unset flag leaves SB3's own default in place and nothing about a stored run changes.
@@ -1330,7 +1256,6 @@ An example is '251206_prone_linear_1e6_test'
         'isr': isr,
         'algorithm': algorithm,
         'num_train': train_for,
-        'obs_norm': observation_normalization,
         'touch': touch,
         'pen_factor': pen_factor,
         'pen_metabolic': pen_metabolic,
@@ -1342,8 +1267,6 @@ An example is '251206_prone_linear_1e6_test'
         # Experiment-defining: it changes the success test and the value of the fixed goal, so a
         # model reloaded without it would be evaluated against a different task.
         'goal_tolerance': args.goal_tolerance,
-        'freeze_leg': freeze_leg,
-        'freeze_arm': freeze_arm,
         # Experiment-defining: 'cut' changes the observation and action spaces, 'ghost'
         # changes mass, inertia and collisions. A run reloaded without these would silently be
         # evaluated on a different body.
@@ -1472,7 +1395,6 @@ An example is '251206_prone_linear_1e6_test'
             gravity_goal_eps=args.gravity_goal_eps,
             gravity_reference_samples=args.gravity_reference_samples,
             goal_tolerance=args.goal_tolerance,
-            freeze_leg=freeze_leg, freeze_arm=freeze_arm,
             missing_limb=missing_limb,
             missing_limb_mode=missing_limb_mode,
             ghost_obs=ghost_obs,

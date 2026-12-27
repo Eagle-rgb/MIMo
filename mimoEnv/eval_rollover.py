@@ -155,8 +155,6 @@ def env_kwargs(config, starting_position, goal):
         # 06.10.2026 The Siegel device. Absent before that date, where None is no device.
         seatback_angle=config.get('seatback_angle'),
         base_angle=config.get('base_angle'),
-        freeze_arm=config.get('freeze_arm', False),
-        freeze_leg=config.get('freeze_leg', False),
         # 04.09.2026 Missing limb. Absent from every data.yml written before that date and
         # from every run with all limbs, where these defaults are exactly what the environment
         # does anyway.

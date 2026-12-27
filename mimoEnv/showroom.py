@@ -26,7 +26,7 @@ def main():
         if done or trunc:
             env.reset()
 
-    print("Elapsed time: ", time.time() - start, "Simulation time:", max_steps*env.dt)
+    print("Elapsed time: ", time.time() - start, "Simulation time:", max_steps*env.unwrapped.dt)
     env.close()
 
 

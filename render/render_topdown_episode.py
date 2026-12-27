@@ -154,8 +154,6 @@ def build_env(config, start, size):
         slope=config.get('slope') or 0.0,
         seatback_angle=config.get('seatback_angle'),
         base_angle=config.get('base_angle'),
-        freeze_arm=config.get('freeze_arm', False),
-        freeze_leg=config.get('freeze_leg', False),
         missing_limb=config.get('missing_limb'),
         missing_limb_mode=config.get('missing_limb_mode', 'cut'),
         ghost_obs=config.get('ghost_obs', 'rest'),

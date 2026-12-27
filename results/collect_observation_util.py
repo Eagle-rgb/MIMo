@@ -7,7 +7,6 @@ import argparse
 from stable_baselines3 import PPO as RL
 from mimoEnv.envs.mimo_env import PROPRIOCEPTION_PARAMS_ONLY_QPOS
 from render.utils import evaluation_video
-from mimoActuation.actuation_pc1 import SpringDamperModel_PC1
 import mujoco
 from PIL import Image
 import os
@@ -134,7 +133,7 @@ def action_to_dict(env, action):
 
     return out
 
-def collect_observations(env, model, n_episodes, save_file=None, pca=None, render=False):
+def collect_observations(env, model, n_episodes, save_file=None, render=False):
     """ Lets the trained model 'model' play in the environment 'env' for a
     total of 'n_episodes'. Specify 'save_file' to a file location of your
     choice to save the output pandas DataFrame to that file.
@@ -169,21 +168,6 @@ def collect_observations(env, model, n_episodes, save_file=None, pca=None, rende
 
             if render:
                 imgs.append(env.mujoco_renderer.render(render_mode='rgb_array'))
-
-            if pca:
-                # 2. Projiziere die Aktion in den PCA-Raum (Synergie-Raum)
-                # Wir müssen raw_action kurz in 2D bringen (1, n_motors) für sklearn
-                action_reshaped = action.reshape(1, -1)
-                pca_space = pca.transform(action_reshaped) 
-
-                # 3. "Ablation": Setze alle Komponenten außer der ersten auf Null
-                # pca_space hat die Form (1, n_components)
-                pca_space_filtered = np.zeros_like(pca_space)
-                pca_space_filtered[0, 0] = pca_space[0, 0] # Nur PC1 behalten
-
-                # 4. Zurück-Transformation in den Motor-Raum
-                # Das ergibt eine Aktion, die NUR aus der ersten Synergie besteht
-                action = pca.inverse_transform(pca_space_filtered)
 
             all_obs_dicts.append(proprio_dict | vesti_dict | potential_dict)
             all_action_dicts.append(action_to_dict(env, action))
